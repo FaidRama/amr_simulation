@@ -43,6 +43,12 @@ map_configs:
       type: delivery
       x: -17.0
       y: 3.0
+  peta_l1_dc.yaml:
+    home_position:
+      x: 0.0
+      y: 0.0
+      yaw: 0.0
+    predefined_points: []
   peta_l1_dc_2.yaml:
     home_position:
       x: 0.0
@@ -63,7 +69,7 @@ profiles:
       x: 0.0
       y: 0.0
       yaw: 0.0
-    map_file: live
+    map_file: peta_l1_dc.yaml
     max_angular_speed: 0.6
     max_linear_speed: 0.35
     predefined_points: []
