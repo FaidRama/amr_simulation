@@ -75,13 +75,13 @@ profiles:
     predefined_points: []
     settings:
       arrival_sound_mode: human
-      max_angular_speed: 0.4
-      max_linear_speed: 0.35
+      max_angular_speed: 0.8
+      max_linear_speed: 0.45
       theme: nordic-slate
       waypoint_pause_duration: 3
 settings:
   arrival_sound_mode: human
-  max_angular_speed: 0.4
-  max_linear_speed: 0.35
+  max_angular_speed: 0.8
+  max_linear_speed: 0.45
   theme: nordic-slate
   waypoint_pause_duration: 3
