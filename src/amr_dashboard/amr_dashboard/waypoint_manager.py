@@ -26,6 +26,7 @@ import time
 import math
 import yaml
 import threading
+import traceback
 from datetime import datetime
 
 import rclpy
@@ -992,9 +993,14 @@ def main(args=None):
         rclpy.spin(node)
     except KeyboardInterrupt:
         node.get_logger().info('Waypoint Manager dimatikan.')
+    except Exception as exc:
+        node.get_logger().error(
+            f'Waypoint Manager crash tidak terduga: {exc}\n{traceback.format_exc()}'
+        )
     finally:
         node.destroy_node()
-        rclpy.shutdown()
+        if rclpy.ok():
+            rclpy.shutdown()
 
 
 if __name__ == '__main__':

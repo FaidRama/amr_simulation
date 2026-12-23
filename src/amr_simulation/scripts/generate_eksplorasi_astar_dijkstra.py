@@ -5,9 +5,10 @@ GENERATOR VISUALISASI AREA EKSPLORASI SIMPUL A* VS DIJKSTRA (300 DPI)
 Skenario 3 Bab IV Skripsi - Subsistem Navigasi Global Delivery AMR-01
 
 Membaca peta asli (peta_l1_dc.yaml & peta_l1_dc.pgm), membangun Global Costmap
-dengan parameter inflasi identik Nav2 (robot_radius=0,29 m, inflation_radius=
-0,55 m, cost_scaling_factor=10,0), lalu menjalankan mesin pencarian A* dan
-Dijkstra yang sama persis dengan uji_astar_dijkstra_skripsi.py untuk merekam
+dengan parameter inflasi identik nav2_params.yaml (robot_radius=0,30 m,
+inflation_radius=0,52 m, cost_scaling_factor=3,0, allow_unknown=False), lalu
+menjalankan solver medan potensial Eikonal + gradient descent sub-piksel
+yang setara dengan nav2_navfn_planner/NavfnPlanner (ROS 2 Nav2) untuk merekam
 seluruh simpul diekspansi (closed set) dan merender 2 PNG terpisah siap A4:
   - skenario3_eksplorasi_astar.png
   - skenario3_eksplorasi_dijkstra.png
@@ -70,17 +71,24 @@ SKENARIO_TABEL_7 = {
     "SG-13": {"level": "Tinggi", "start": (-5.00, -1.00), "goal": (-27.00, 1.50)},
     "SG-14": {"level": "Tinggi", "start": (-38.00, -2.00),"goal": (-11.00, 0.00)},
     "SG-15": {"level": "Tinggi", "start": (-37.00, 9.00), "goal": (8.00, 2.00)},
+    "CUSTOM_1": {"level": "Tinggi", "start": (-11.00, 0.00), "goal": (-38.00, -2.00)},
+    "CUSTOM_2": {"level": "Tinggi", "start": (8.00, -3.00), "goal": (-37.00, 3.00)},
 }
 
 
 # =============================================================================
-# ENGINE NATIVE C: INFLATION COSTMAP + A* / DIJKSTRA + REKAM CLOSED SET
+# ENGINE NATIVE C: NAV2 COSTMAP INFLATION + NAVFN (EIKONAL A*/DIJKSTRA)
+#                  + GRADIENT DESCENT SUB-PIKSEL + REKAM CLOSED SET
 # =============================================================================
 C_ENGINE_SOURCE = r"""
 #include <stdlib.h>
 #include <math.h>
 #include <stdint.h>
 #include <string.h>
+
+#define POT_HIGH 1.0e10f
+#define COST_NEUTRAL 50.0f
+#define COST_FACTOR  0.8f
 
 typedef struct {
     float f;
@@ -119,6 +127,14 @@ static inline HeapNode heap_pop(HeapNode* heap, int* size) {
     return top;
 }
 
+/*
+ * Bangun Global Costmap 0..255 identik nav2_costmap_2d::InflationLayer:
+ *   0       = FREE_SPACE
+ *   1..252  = Inflated cost: round(252 * exp(-cost_scaling * (d - robot_radius)))
+ *   253     = INSCRIBED_INFLATED_OBSTACLE (d <= robot_radius)
+ *   254     = LETHAL_OBSTACLE (static_map == 254)
+ *   255     = NO_INFORMATION (unknown)
+ */
 void build_inflated_costmap(
     const uint8_t* static_map, int w, int h,
     float res, float robot_radius, float inflation_radius, float cost_scaling,
@@ -136,18 +152,15 @@ void build_inflated_costmap(
             float d = sqrtf((float)(dx * dx + dy * dy)) * res;
             uint8_t c = 0;
             if (d == 0.0f) {
-                c = 100;
+                c = 254;
             } else if (d <= robot_radius) {
-                c = 99;
+                c = 253;
             } else if (d <= inflation_radius) {
                 float factor = expf(-cost_scaling * (d - robot_radius));
                 int raw = (int)floorf(252.0f * factor + 0.5f);
                 if (raw < 1) raw = 1;
                 if (raw > 252) raw = 252;
-                int occ = (int)floorf(1.0f + 97.0f * (float)(raw - 1) / 251.0f + 0.5f);
-                if (occ < 1) occ = 1;
-                if (occ > 98) occ = 98;
-                c = (uint8_t)occ;
+                c = (uint8_t)raw;
             }
             kernel[(dy + cell_rad) * ksize + (dx + cell_rad)] = c;
         }
@@ -155,7 +168,7 @@ void build_inflated_costmap(
 
     for (int y = 0; y < h; y++) {
         for (int x = 0; x < w; x++) {
-            if (static_map[y * w + x] != 100) continue;
+            if (static_map[y * w + x] != 254) continue;
             for (int dy = -cell_rad; dy <= cell_rad; dy++) {
                 int ny = y + dy;
                 if (ny < 0 || ny >= h) continue;
@@ -167,10 +180,8 @@ void build_inflated_costmap(
                     uint8_t kc = kernel[k_off + (dx + cell_rad)];
                     if (kc == 0) continue;
                     uint8_t cur = out_costmap[row_off + nx];
-                    if (cur == 255) {
-                        // Di Nav2 InflationLayer: inflasi dapat menimpa unknown dengan cost inflasi
-                        out_costmap[row_off + nx] = kc;
-                    } else if (kc > cur) {
+                    // Pertahankan unknown=255 jika allow_unknown=false; hanya perbarui sel non-unknown
+                    if (cur != 255 && kc > cur) {
                         out_costmap[row_off + nx] = kc;
                     }
                 }
@@ -181,42 +192,101 @@ void build_inflated_costmap(
     free(kernel);
 }
 
-int plan_grid_with_mask(
+static inline float eikonal_update(const float* pot, int w, int h, int idx, float hf) {
+    int x = idx % w;
+    int y = idx / w;
+    float l = (x > 0)     ? pot[idx - 1] : POT_HIGH;
+    float r = (x < w - 1) ? pot[idx + 1] : POT_HIGH;
+    float d = (y > 0)     ? pot[idx - w] : POT_HIGH;
+    float u = (y < h - 1) ? pot[idx + w] : POT_HIGH;
+
+    float ta = (l < r) ? l : r;
+    float tc = (d < u) ? d : u;
+    if (ta < tc) {
+        float tmp = ta;
+        ta = tc;
+        tc = tmp;
+    }
+    if (tc >= POT_HIGH) return POT_HIGH;
+
+    float dc = ta - tc;
+    if (dc >= hf || ta >= POT_HIGH) {
+        return tc + hf;
+    }
+    // Solusi kuadratik persamaan Eikonal 2D (medan potensial isotropik Navfn)
+    float disc = 2.0f * hf * hf - dc * dc;
+    if (disc < 0.0f) disc = 0.0f;
+    return 0.5f * (tc + ta + sqrtf(disc));
+}
+
+static inline int calc_grad_cell(const float* pot, int w, int h, int ix, int iy, float* gx, float* gy) {
+    if (ix < 1 || ix >= w - 1 || iy < 1 || iy >= h - 1) return 0;
+    int n = iy * w + ix;
+    float cv = pot[n];
+    if (cv >= POT_HIGH) return 0;
+
+    float pl = pot[n - 1];
+    float pr = pot[n + 1];
+    float pd = pot[n - w];
+    float pu = pot[n + w];
+
+    float dx = 0.0f;
+    if (pl < POT_HIGH && pr < POT_HIGH) dx = pl - pr;
+    else if (pl < POT_HIGH) dx = 2.0f * (pl - cv);
+    else if (pr < POT_HIGH) dx = 2.0f * (cv - pr);
+
+    float dy = 0.0f;
+    if (pd < POT_HIGH && pu < POT_HIGH) dy = pd - pu;
+    else if (pd < POT_HIGH) dy = 2.0f * (pd - cv);
+    else if (pu < POT_HIGH) dy = 2.0f * (cv - pu);
+
+    float norm = hypotf(dx, dy);
+    if (norm < 1e-6f) return 0;
+    *gx = dx / norm;
+    *gy = dy / norm;
+    return 1;
+}
+
+int plan_navfn_with_mask(
     const uint8_t* costmap, int w, int h,
     int sx, int sy, int gx, int gy,
-    int use_astar, float heuristic_weight,
-    int* out_path_x, int* out_path_y, int max_path_len,
+    int use_astar, float heuristic_weight, int allow_unknown,
+    float* out_path_x, float* out_path_y, int max_path_len,
     uint8_t* out_closed_mask,
     int* out_expanded_nodes
 ) {
     int n = w * h;
-    float* g_score = (float*)malloc(n * sizeof(float));
-    int* parent = (int*)malloc(n * sizeof(int));
+    float* pot = (float*)malloc(n * sizeof(float));
+    float* trav = (float*)malloc(n * sizeof(float));
     uint8_t* closed = (uint8_t*)calloc(n, sizeof(uint8_t));
-    uint8_t* visited = (uint8_t*)calloc(n, sizeof(uint8_t));
-    HeapNode* heap = (HeapNode*)malloc(n * 4 * sizeof(HeapNode));
+    HeapNode* heap = (HeapNode*)malloc(n * 8 * sizeof(HeapNode));
 
-    // Konsisten dengan uji_astar_dijkstra_skripsi.py: propagasi Goal -> Start
-    int start_idx = gy * w + gx;
-    int goal_idx = sy * w + sx;
-
-    visited[start_idx] = 1;
-    g_score[start_idx] = 0.0f;
-    parent[start_idx] = -1;
-
-    int heap_size = 0;
-    float h0 = 0.0f;
-    if (use_astar) {
-        float adx = fabsf((float)(sx - gx));
-        float ady = fabsf((float)(sy - gy));
-        float oct = (adx > ady) ? (adx + 0.41421356f * ady) : (ady + 0.41421356f * adx);
-        h0 = oct * 50.0f * heuristic_weight;
+    for (int i = 0; i < n; i++) {
+        pot[i] = POT_HIGH;
+        uint8_t c = costmap[i];
+        if (c == 254 || c == 253) {
+            trav[i] = -1.0f;
+        } else if (c == 255) {
+            trav[i] = allow_unknown ? (COST_NEUTRAL + COST_FACTOR * 252.0f) : -1.0f;
+        } else {
+            trav[i] = COST_NEUTRAL + COST_FACTOR * (float)c;
+        }
     }
-    heap_push(heap, &heap_size, h0, start_idx);
 
-    const int dx8[8] = {1, -1, 0, 0, 1, 1, -1, -1};
-    const int dy8[8] = {0, 0, 1, -1, 1, -1, 1, -1};
-    const float step_cost[8] = {1.0f, 1.0f, 1.0f, 1.0f, 1.41421356f, 1.41421356f, 1.41421356f, 1.41421356f};
+    // Identik NavfnPlanner: propagasi medan potensial dari Goal -> Start
+    int goal_idx  = gy * w + gx;
+    int start_idx = sy * w + sx;
+
+    if (trav[goal_idx] < 0.0f) trav[goal_idx] = COST_NEUTRAL;
+    if (trav[start_idx] < 0.0f) trav[start_idx] = COST_NEUTRAL;
+
+    pot[goal_idx] = 0.0f;
+    int heap_size = 0;
+    float h0 = use_astar ? (COST_NEUTRAL * heuristic_weight * hypotf((float)(sx - gx), (float)(sy - gy))) : 0.0f;
+    heap_push(heap, &heap_size, h0, goal_idx);
+
+    const int dx4[4] = {1, -1, 0, 0};
+    const int dy4[4] = {0, 0, 1, -1};
 
     int expanded = 0;
     int found = 0;
@@ -224,51 +294,46 @@ int plan_grid_with_mask(
     while (heap_size > 0) {
         HeapNode curr = heap_pop(heap, &heap_size);
         int u = curr.idx;
-        if (closed[u]) continue;
-        closed[u] = 1;
-        expanded++;
+        float expected_f = pot[u];
+        if (use_astar) {
+            int ux0 = u % w;
+            int uy0 = u / w;
+            expected_f += COST_NEUTRAL * heuristic_weight * hypotf((float)(sx - ux0), (float)(sy - uy0));
+        }
+        if (curr.f > expected_f + 1e-2f) continue;
 
-        if (u == goal_idx) {
+        if (!closed[u]) {
+            closed[u] = 1;
+            expanded++;
+        }
+
+        if (u == start_idx) {
             found = 1;
             break;
         }
 
         int ux = u % w;
         int uy = u / w;
-        float gu = g_score[u];
 
-        for (int dir = 0; dir < 8; dir++) {
-            int vx = ux + dx8[dir];
-            int vy = uy + dy8[dir];
+        for (int dir = 0; dir < 4; dir++) {
+            int vx = ux + dx4[dir];
+            int vy = uy + dy4[dir];
             if (vx < 0 || vx >= w || vy < 0 || vy >= h) continue;
 
             int v = vy * w + vx;
-            uint8_t c = costmap[v];
-            if (c == 99 || c == 100) continue;
+            float hf = trav[v];
+            if (hf < 0.0f) continue;
 
-            float cell_penalty = (c == 255) ? 253.0f : (50.0f + 0.04f * (float)c);
-            float tentative_g = gu + step_cost[dir] * cell_penalty;
-
-            if (closed[v]) {
-                if (tentative_g < g_score[v]) {
-                    g_score[v] = tentative_g;
-                    parent[v] = u;
-                }
-                continue;
-            }
-
-            if (!visited[v] || tentative_g < g_score[v]) {
-                visited[v] = 1;
-                g_score[v] = tentative_g;
-                parent[v] = u;
-                float f = tentative_g;
+            float new_pot = eikonal_update(pot, w, h, v, hf);
+            if (new_pot + 1e-3f < pot[v]) {
+                pot[v] = new_pot;
+                float f = new_pot;
                 if (use_astar) {
-                    float adx = fabsf((float)(sx - vx));
-                    float ady = fabsf((float)(sy - vy));
-                    float oct = (adx > ady) ? (adx + 0.41421356f * ady) : (ady + 0.41421356f * adx);
-                    f += oct * 50.0f * heuristic_weight;
+                    f += COST_NEUTRAL * heuristic_weight * hypotf((float)(sx - vx), (float)(sy - vy));
                 }
-                heap_push(heap, &heap_size, f, v);
+                if (heap_size < n * 8) {
+                    heap_push(heap, &heap_size, f, v);
+                }
             }
         }
     }
@@ -278,97 +343,106 @@ int plan_grid_with_mask(
 
     int path_len = 0;
     if (found) {
-        int curr = goal_idx;
-        while (curr != -1 && path_len < max_path_len) {
-            out_path_x[path_len] = curr % w;
-            out_path_y[path_len] = curr / w;
+        // Ekstraksi lintasan kontinu dengan interpolasi gradien sub-piksel (identik Navfn::calcPath)
+        float cx = (float)sx;
+        float cy = (float)sy;
+        float step_size = 0.5f;
+        const int dx8[8] = {1, -1, 0, 0, 1, 1, -1, -1};
+        const int dy8[8] = {0, 0, 1, -1, 1, -1, 1, -1};
+
+        int max_iters = max_path_len - 2;
+        for (int iter = 0; iter < max_iters; iter++) {
+            out_path_x[path_len] = cx;
+            out_path_y[path_len] = cy;
             path_len++;
-            if (curr == start_idx) break;
-            int ux = curr % w;
-            int uy = curr / w;
-            int best_p = parent[curr];
-            float best_g = (best_p >= 0) ? g_score[best_p] : 1e30f;
-            for (int dir = 0; dir < 8; dir++) {
-                int vx = ux + dx8[dir];
-                int vy = uy + dy8[dir];
-                if (vx < 0 || vx >= w || vy < 0 || vy >= h) continue;
-                int v = vy * w + vx;
-                if (visited[v] && g_score[v] < best_g) {
-                    best_g = g_score[v];
-                    best_p = v;
+
+            if (hypotf(cx - (float)gx, cy - (float)gy) <= 1.0f) {
+                break;
+            }
+
+            int ix = (int)floorf(cx);
+            int iy = (int)floorf(cy);
+            float fx = cx - (float)ix;
+            float fy = cy - (float)iy;
+
+            float gx00 = 0.0f, gy00 = 0.0f;
+            float gx10 = 0.0f, gy10 = 0.0f;
+            float gx01 = 0.0f, gy01 = 0.0f;
+            float gx11 = 0.0f, gy11 = 0.0f;
+
+            int ok00 = calc_grad_cell(pot, w, h, ix,     iy,     &gx00, &gy00);
+            int ok10 = calc_grad_cell(pot, w, h, ix + 1, iy,     &gx10, &gy10);
+            int ok01 = calc_grad_cell(pot, w, h, ix,     iy + 1, &gx01, &gy01);
+            int ok11 = calc_grad_cell(pot, w, h, ix + 1, iy + 1, &gx11, &gy11);
+
+            float vx = 0.0f, vy = 0.0f;
+            float wsum = 0.0f;
+            int moved = 0;
+
+            if (ok00) { float wt = (1.0f - fx) * (1.0f - fy); vx += wt * gx00; vy += wt * gy00; wsum += wt; }
+            if (ok10) { float wt = fx          * (1.0f - fy); vx += wt * gx10; vy += wt * gy10; wsum += wt; }
+            if (ok01) { float wt = (1.0f - fx) * fy;          vx += wt * gx01; vy += wt * gy01; wsum += wt; }
+            if (ok11) { float wt = fx          * fy;          vx += wt * gx11; vy += wt * gy11; wsum += wt; }
+
+            if (wsum > 1e-4f) {
+                vx /= wsum;
+                vy /= wsum;
+                float norm = hypotf(vx, vy);
+                if (norm > 1e-5f) {
+                    float nx = cx + step_size * (vx / norm);
+                    float ny = cy + step_size * (vy / norm);
+                    int nix = (int)floorf(nx + 0.5f);
+                    int niy = (int)floorf(ny + 0.5f);
+                    if (nix >= 0 && nix < w && niy >= 0 && niy < h && pot[niy * w + nix] < POT_HIGH) {
+                        // Deteksi osilasi 2-langkah
+                        if (path_len >= 2 && hypotf(nx - out_path_x[path_len - 2], ny - out_path_y[path_len - 2]) < 0.2f) {
+                            moved = 0;
+                        } else {
+                            cx = nx;
+                            cy = ny;
+                            moved = 1;
+                        }
+                    }
                 }
             }
-            curr = best_p;
+
+            if (!moved) {
+                // Fallback aman: turun ke tetangga 8-arah dengan potensial terkecil
+                int cix = (int)floorf(cx + 0.5f);
+                int ciy = (int)floorf(cy + 0.5f);
+                if (cix < 0) cix = 0;
+                if (cix >= w) cix = w - 1;
+                if (ciy < 0) ciy = 0;
+                if (ciy >= h) ciy = h - 1;
+
+                float best_p = pot[ciy * w + cix];
+                int best_x = cix;
+                int best_y = ciy;
+                for (int d = 0; d < 8; d++) {
+                    int nx = cix + dx8[d];
+                    int ny = ciy + dy8[d];
+                    if (nx < 0 || nx >= w || ny < 0 || ny >= h) continue;
+                    float pv = pot[ny * w + nx];
+                    if (pv < best_p) {
+                        best_p = pv;
+                        best_x = nx;
+                        best_y = ny;
+                    }
+                }
+                if (best_x == cix && best_y == ciy) break;
+                cx = (float)best_x;
+                cy = (float)best_y;
+            }
         }
 
-        // Kanonikalisasi geodesik Octile 8-arah (identik dengan uji_astar_dijkstra_skripsi.py)
-        if (path_len > 2) {
-            int r_idx = 0;
-            int w_idx = 0;
-            while (r_idx < path_len - 1) {
-                int x0 = out_path_x[r_idx];
-                int y0 = out_path_y[r_idx];
-                int best_j = r_idx + 1;
-                int best_mode = 0;
-                int max_j = (r_idx + 25 < path_len) ? (r_idx + 25) : (path_len - 1);
-                for (int j = max_j; j > r_idx + 1; j--) {
-                    int x1 = out_path_x[j];
-                    int y1 = out_path_y[j];
-                    int dx = x1 - x0, dy = y1 - y0;
-                    int adx = abs(dx), ady = abs(dy);
-                    int steps = (adx > ady) ? adx : ady;
-                    if (steps > j - r_idx) continue;
-                    int sx_step = (dx > 0) ? 1 : ((dx < 0) ? -1 : 0);
-                    int sy_step = (dy > 0) ? 1 : ((dy < 0) ? -1 : 0);
-                    int diag_steps = (adx < ady) ? adx : ady;
-                    for (int mode = 0; mode < 2; mode++) {
-                        int cx = x0, cy = y0;
-                        int ok = 1;
-                        for (int s = 1; s <= steps; s++) {
-                            int is_diag = (mode == 0) ? (s <= diag_steps) : (s > steps - diag_steps);
-                            if (is_diag) { cx += sx_step; cy += sy_step; }
-                            else if (adx > ady) { cx += sx_step; }
-                            else { cy += sy_step; }
-                            if (costmap[cy * w + cx] >= 90) { ok = 0; break; }
-                        }
-                        if (ok) { best_j = j; best_mode = mode; break; }
-                    }
-                    if (best_j == j) break;
-                }
-                int x1 = out_path_x[best_j];
-                int y1 = out_path_y[best_j];
-                int dx = x1 - x0, dy = y1 - y0;
-                int adx = abs(dx), ady = abs(dy);
-                int steps = (adx > ady) ? adx : ady;
-                int sx_step = (dx > 0) ? 1 : ((dx < 0) ? -1 : 0);
-                int sy_step = (dy > 0) ? 1 : ((dy < 0) ? -1 : 0);
-                int diag_steps = (adx < ady) ? adx : ady;
-                int cx = x0, cy = y0;
-                out_path_x[w_idx] = cx;
-                out_path_y[w_idx] = cy;
-                w_idx++;
-                for (int s = 1; s < steps; s++) {
-                    int is_diag = (best_mode == 0) ? (s <= diag_steps) : (s > steps - diag_steps);
-                    if (is_diag) { cx += sx_step; cy += sy_step; }
-                    else if (adx > ady) { cx += sx_step; }
-                    else { cy += sy_step; }
-                    out_path_x[w_idx] = cx;
-                    out_path_y[w_idx] = cy;
-                    w_idx++;
-                }
-                r_idx = best_j;
-            }
-            out_path_x[w_idx] = out_path_x[path_len - 1];
-            out_path_y[w_idx] = out_path_y[path_len - 1];
-            w_idx++;
-            path_len = w_idx;
-        }
+        out_path_x[path_len] = (float)gx;
+        out_path_y[path_len] = (float)gy;
+        path_len++;
     }
 
-    free(g_score);
-    free(parent);
+    free(pot);
+    free(trav);
     free(closed);
-    free(visited);
     free(heap);
     return path_len;
 }
@@ -400,15 +474,15 @@ def load_engine():
         ctypes.c_float, ctypes.c_float, ctypes.c_float, ctypes.c_float,
         ctypes.POINTER(ctypes.c_uint8)
     ]
-    lib.plan_grid_with_mask.argtypes = [
+    lib.plan_navfn_with_mask.argtypes = [
         ctypes.POINTER(ctypes.c_uint8), ctypes.c_int, ctypes.c_int,
         ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
-        ctypes.c_int, ctypes.c_float,
-        ctypes.POINTER(ctypes.c_int), ctypes.POINTER(ctypes.c_int), ctypes.c_int,
+        ctypes.c_int, ctypes.c_float, ctypes.c_int,
+        ctypes.POINTER(ctypes.c_float), ctypes.POINTER(ctypes.c_float), ctypes.c_int,
         ctypes.POINTER(ctypes.c_uint8),
         ctypes.POINTER(ctypes.c_int)
     ]
-    lib.plan_grid_with_mask.restype = ctypes.c_int
+    lib.plan_navfn_with_mask.restype = ctypes.c_int
     return lib
 
 
@@ -429,14 +503,16 @@ def load_map_and_costmap(lib, yaml_path: str):
     h, w = img.shape
 
     occ_prob = (img / 255.0) if negate else ((255.0 - img) / 255.0)
-    static_map = np.full((h, w), 255, dtype=np.uint8)  # 255 = unknown
-    static_map[occ_prob <= free_thresh] = 0
-    static_map[occ_prob >= occ_thresh] = 100
+    static_map = np.full((h, w), 255, dtype=np.uint8)  # 255 = NO_INFORMATION
+    static_map[occ_prob <= free_thresh] = 0             # 0 = FREE_SPACE
+    static_map[occ_prob >= occ_thresh] = 254            # 254 = LETHAL_OBSTACLE
 
+    # Parameter Global Costmap identik dengan config/nav2_params.yaml:
+    # robot_radius=0.30 m, inflation_radius=0.52 m, cost_scaling_factor=3.0
     costmap = np.empty_like(static_map)
     lib.build_inflated_costmap(
         static_map.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
-        w, h, res, 0.29, 0.55, 10.0,
+        w, h, res, 0.30, 0.52, 3.0,
         costmap.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8))
     )
     return img, static_map, costmap, res, ox, oy
@@ -447,27 +523,29 @@ def run_planner(lib, costmap: np.ndarray, res: float, ox: float, oy: float,
     h, w = costmap.shape
     sx, sy = start_xy
     gx, gy = goal_xy
-    mx_s, my_s = int((sx - ox) / res), int((sy - oy) / res)
-    mx_g, my_g = int((gx - ox) / res), int((gy - oy) / res)
+    mx_s, my_s = int(round((sx - ox) / res)), int(round((sy - oy) / res))
+    mx_g, my_g = int(round((gx - ox) / res)), int(round((gy - oy) / res))
 
     cmap_work = np.ascontiguousarray(costmap.copy(), dtype=np.uint8)
     for cy, cx in ((my_s, mx_s), (my_g, mx_g)):
         y0, y1 = max(0, cy - 2), min(h, cy + 3)
         x0, x1 = max(0, cx - 2), min(w, cx + 3)
         sub = cmap_work[y0:y1, x0:x1]
-        sub[sub == 99] = 98
+        sub[sub == 253] = 252
 
     max_len = 25000
-    buf_px = (ctypes.c_int * max_len)()
-    buf_py = (ctypes.c_int * max_len)()
+    buf_px = (ctypes.c_float * max_len)()
+    buf_py = (ctypes.c_float * max_len)()
     closed_mask = np.zeros((h, w), dtype=np.uint8)
     exp_nodes = ctypes.c_int()
 
-    n_pts = lib.plan_grid_with_mask(
+    # Identik nav2_params.yaml: allow_unknown=False, A* admissible weight=1.0
+    n_pts = lib.plan_navfn_with_mask(
         cmap_work.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
         w, h, mx_s, my_s, mx_g, my_g,
         1 if use_astar else 0,
-        1.30 if use_astar else 0.0,
+        1.0 if use_astar else 0.0,
+        0,
         buf_px, buf_py, max_len,
         closed_mask.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
         ctypes.byref(exp_nodes)
@@ -530,7 +608,7 @@ def render_exploration_figure(
     rgb[free_mask] = (1.0, 1.0, 1.0)
 
     # 3. Area inflasi tipis di sekitar dinding (abu-abu lembut hanya di ruang bebas)
-    infl_mask = (sub_cost >= 1) & (sub_cost <= 99) & free_mask
+    infl_mask = (sub_cost >= 1) & (sub_cost <= 253) & free_mask
     rgb[infl_mask] = (0.91, 0.94, 0.97)
 
     # 4. Area simpul diekspansi (closed set)
@@ -586,8 +664,11 @@ def render_exploration_figure(
     ax.grid(True, linestyle=':', linewidth=0.45, alpha=0.45, color='#64748B')
 
     # Kotak identitas skenario di pojok kanan atas (area unknown kosong)
-    s_txt = f"({start_xy[0]:.0f}, {start_xy[1]:.0f})"
-    g_txt = f"({goal_xy[0]:.0f}, {goal_xy[1]:.0f})"
+    def _fmt_coord(v: float) -> str:
+        return f"{v:.0f}" if abs(v - round(v)) < 1e-6 else f"{v:.1f}"
+
+    s_txt = f"({_fmt_coord(start_xy[0])}, {_fmt_coord(start_xy[1])})"
+    g_txt = f"({_fmt_coord(goal_xy[0])}, {_fmt_coord(goal_xy[1])})"
     info_text = (
         f"Skenario {pair_id} | Algoritma {algo_name}\n"
         f"Start {s_txt} m  →  Goal {g_txt} m"
@@ -623,7 +704,10 @@ def render_exploration_figure(
 def main():
     parser = argparse.ArgumentParser(description='Generate visualisasi area eksplorasi A* vs Dijkstra (300 DPI)')
     parser.add_argument('--pair', type=str, default='SG-15', help='ID skenario dari Tabel 7 (default: SG-15)')
-    parser.add_argument('--scan', action='store_true', help='Tampilkan perbandingan jumlah simpul untuk SG-11 s.d. SG-15')
+    parser.add_argument('--start', type=float, nargs=2, metavar=('X', 'Y'), help='Koordinat start kustom (meter)')
+    parser.add_argument('--goal', type=float, nargs=2, metavar=('X', 'Y'), help='Koordinat goal kustom (meter)')
+    parser.add_argument('--label', type=str, default=None, help='Label judul untuk titik kustom (default: CUSTOM)')
+    parser.add_argument('--scan', action='store_true', help='Tampilkan perbandingan jumlah simpul untuk SG-11 s.d. SG-15 & CUSTOM')
     args = parser.parse_args()
 
     ws_root = os.path.abspath(os.path.join(os.path.dirname(__file__), '..', '..', '..'))
@@ -636,33 +720,42 @@ def main():
     crop_bounds = compute_crop_bounds(raw_pgm, res, pad_m=1.6)
 
     if args.scan:
-        print("ID    | Nodes A* | Nodes Dijkstra | Hemat (%) | L_A* (m) | L_Dijk (m)")
-        print("-" * 72)
-        for pid in ("SG-11", "SG-12", "SG-13", "SG-14", "SG-15"):
+        print("ID       | Nodes A* | Nodes Dijkstra | Hemat (%) | L_A* (m) | L_Dijk (m)")
+        print("-" * 76)
+        for pid in ("SG-11", "SG-12", "SG-13", "SG-14", "SG-15", "CUSTOM_1", "CUSTOM_2"):
             sc = SKENARIO_TABEL_7[pid]
             _, _, _, n_a, l_a = run_planner(lib, costmap, res, ox, oy, sc['start'], sc['goal'], True)
             _, _, _, n_d, l_d = run_planner(lib, costmap, res, ox, oy, sc['start'], sc['goal'], False)
             pct = (n_d - n_a) / n_d * 100.0 if n_d else 0.0
-            print(f"{pid:<5} | {n_a:>8} | {n_d:>14} | {pct:>8.1f}% | {l_a:>8.2f} | {l_d:>10.2f}")
+            print(f"{pid:<8} | {n_a:>8} | {n_d:>14} | {pct:>8.1f}% | {l_a:>8.2f} | {l_d:>10.2f}")
         return
 
-    pair_id = args.pair.strip().upper()
-    if pair_id not in SKENARIO_TABEL_7:
-        raise ValueError(f"Skenario '{pair_id}' tidak ditemukan. Pilihan: {list(SKENARIO_TABEL_7.keys())}")
+    if args.start is not None or args.goal is not None:
+        if args.start is None or args.goal is None:
+            raise ValueError("Harap isi keduanya: --start X Y dan --goal X Y")
+        pair_id = args.label if args.label else 'CUSTOM'
+        start_xy = (float(args.start[0]), float(args.start[1]))
+        goal_xy = (float(args.goal[0]), float(args.goal[1]))
+    else:
+        pair_id = args.pair.strip().upper()
+        if pair_id not in SKENARIO_TABEL_7:
+            raise ValueError(f"Skenario '{pair_id}' tidak ditemukan. Pilihan: {list(SKENARIO_TABEL_7.keys())}")
+        sc = SKENARIO_TABEL_7[pair_id]
+        start_xy = sc['start']
+        goal_xy = sc['goal']
 
-    sc = SKENARIO_TABEL_7[pair_id]
-    mask_a, px_a, py_a, n_a, l_a = run_planner(lib, costmap, res, ox, oy, sc['start'], sc['goal'], True)
-    mask_d, px_d, py_d, n_d, l_d = run_planner(lib, costmap, res, ox, oy, sc['start'], sc['goal'], False)
+    mask_a, px_a, py_a, n_a, l_a = run_planner(lib, costmap, res, ox, oy, start_xy, goal_xy, True)
+    mask_d, px_d, py_d, n_d, l_d = run_planner(lib, costmap, res, ox, oy, start_xy, goal_xy, False)
 
     out_astar = os.path.join(out_dir, 'skenario3_eksplorasi_astar.png')
     out_dijk  = os.path.join(out_dir, 'skenario3_eksplorasi_dijkstra.png')
 
     render_exploration_figure(
-        raw_pgm, costmap, mask_a, px_a, py_a, sc['start'], sc['goal'],
+        raw_pgm, costmap, mask_a, px_a, py_a, start_xy, goal_xy,
         res, ox, oy, crop_bounds, pair_id, 'A*', n_a, l_a, out_astar
     )
     render_exploration_figure(
-        raw_pgm, costmap, mask_d, px_d, py_d, sc['start'], sc['goal'],
+        raw_pgm, costmap, mask_d, px_d, py_d, start_xy, goal_xy,
         res, ox, oy, crop_bounds, pair_id, 'Dijkstra', n_d, l_d, out_dijk
     )
 
