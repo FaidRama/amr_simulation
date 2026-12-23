@@ -2,26 +2,30 @@
 # -*- coding: utf-8 -*-
 """
 =============================================================================
-=SUITE PENGUJIAN TERPADU HUMAN-AWARE BEHAVIOR AMR (SKRIPSI — UJI 1 s/d UJI 8)
+ SUITE PENGUJIAN HUMAN-AWARE BEHAVIOR AMR — VERSI REVISI (5 TRIAL / SKENARIO)
 =============================================================================
-Selaras dengan TEMPLATE_RANGKUMAN_PENGUJIAN_HUMAN_AWARE.md:
-  [1] Uji 1 : Kalibrasi & Akurasi Estimasi Jarak Monokuler (+ Variasi Tinggi)
-  [2] Uji 2 : Selektivitas Filter Koridor Tengah (In vs Outside Corridor)
-  [3] Uji 3 : Akurasi Klasifikasi Aktivitas, Arah, Ego-Motion & Multi-Person
-  [4] Uji 4 : Stabilitas FSM (Hysteresis & Debounce / Anti-Chattering)
-  [5] Uji 5 : Respons Dinamis Kecepatan & Pengereman Adaptif (20 Hz)
-  [6] Uji 6 : Integrasi Interaksi Sosial 4-Fase, Kontekstual & Fail-Safe
-  [7] Uji 7 : Komparasi End-to-End (Nav2 Baseline vs Human-Aware Adaptif)
-  [8] Uji 8 : Performa Komputasi Edge AI (FPS/Inferensi) & Pencahayaan
-  [9] Diagnostik Live Status Topik ROS 2 Pra-Uji
+ Fokus 100% pada subsistem Human-Aware Behavior (tanpa komparasi Nav2/DWA):
+   [1] Uji 1 : Deteksi Manusia & Performa Komputasi Edge AI (YOLO11n-Pose)
+   [2] Uji 2 : Akurasi Estimasi Jarak Monokular & Klasifikasi Zona Kedekatan
+   [3] Uji 3 : Selektivitas Filter Koridor Tengah (In vs Outside Corridor)
+   [4] Uji 4 : Klasifikasi Aktivitas, Arah, Ego-Motion (/odom) & Multi-Person
+   [5] Uji 5 : Stabilitas FSM (Hysteresis & Asymmetric Debounce / Chattering)
+   [6] Uji 6 : Respons Pembatasan Kecepatan (/cmd_vel_safe) & Siklus FSM 4-Fase
+   [7] Cek Progres Pengumpulan Data (Target 5/5 Trial per Skenario)
+   [8] Diagnostik Live Status Topik ROS 2 Pra-Uji
+
+ Direktori output default TERPISAH dari uji lama:
+   <workspace_root>/hasil_pengujian_human_aware_v2/
 =============================================================================
 """
 
 import argparse
 import csv
+import glob
 import json
 import math
 import os
+import re
 import statistics
 import sys
 import threading
@@ -42,11 +46,13 @@ except ImportError:
     HAS_ROS2 = False
 
 
-ROBOT_RADIUS_M = 0.29  # Radius footprint sasis robot (sesuai nav2_params & evaluasi_navigasi)
+ROBOT_RADIUS_M = 0.29  # Radius footprint sasis robot (m)
+DEFAULT_TRIALS = 5
+OUTPUT_FOLDER_NAME = "hasil_pengujian_human_aware_v2"
 
 
 def resolve_output_dir(custom_dir: str = None) -> str:
-    """Simpan hasil ke <workspace_root>/hasil_pengujian_behavior atau fallback ~/hasil_pengujian_behavior."""
+    """Simpan hasil ke <workspace_root>/hasil_pengujian_human_aware_v2 (terpisah dari uji lama)."""
     if custom_dir:
         return os.path.abspath(os.path.expanduser(custom_dir))
     for base in (os.path.dirname(os.path.abspath(__file__)), os.getcwd()):
@@ -57,12 +63,12 @@ def resolve_output_dir(custom_dir: str = None) -> str:
                 and os.path.isdir(os.path.join(cur, "src", "amr_simulation"))
                 and os.path.isdir(os.path.join(cur, "src", "amr_dashboard"))
             ):
-                return os.path.join(cur, "hasil_pengujian_behavior")
+                return os.path.join(cur, OUTPUT_FOLDER_NAME)
             parent = os.path.dirname(cur)
             if parent == cur:
                 break
             cur = parent
-    return os.path.expanduser("~/hasil_pengujian_behavior")
+    return os.path.expanduser(f"~/{OUTPUT_FOLDER_NAME}")
 
 
 def sanitize_slug(text: str, default: str = "uji") -> str:
@@ -75,14 +81,6 @@ def quaternion_to_yaw(qx: float, qy: float, qz: float, qw: float) -> float:
     siny_cosp = 2.0 * (qw * qz + qx * qy)
     cosy_cosp = 1.0 - 2.0 * (qy * qy + qz * qz)
     return math.atan2(siny_cosp, cosy_cosp)
-
-
-def normalize_angle(angle: float) -> float:
-    while angle > math.pi:
-        angle -= 2.0 * math.pi
-    while angle < -math.pi:
-        angle += 2.0 * math.pi
-    return angle
 
 
 def mean_sd(values):
@@ -111,9 +109,9 @@ def raw_state_without_hysteresis(ratio, t_med: float = 0.60, t_near: float = 0.8
 
 
 def expected_zone_from_distance(d_m: float) -> str:
-    if d_m <= 1.80:
+    if d_m <= 1.87:
         return "NEAR"
-    if d_m <= 2.70:
+    if d_m <= 2.65:
         return "MEDIUM"
     return "FAR"
 
@@ -137,10 +135,68 @@ def input_float(prompt: str, default: float) -> float:
         return default
 
 
+def input_int(prompt: str, default: int) -> int:
+    raw = input(f"{prompt} (default {default}): ").strip()
+    if not raw:
+        return default
+    try:
+        val = int(raw)
+        return val if val > 0 else default
+    except ValueError:
+        print(f"   ⚠️ Input tidak valid, memakai default {default}")
+        return default
+
+
+def count_existing_trials(sub_dir: str, prefix: str) -> int:
+    if not os.path.isdir(sub_dir):
+        return 0
+    pattern = os.path.join(sub_dir, f"{prefix}_t*.csv")
+    return len(glob.glob(pattern))
+
+
+def next_trial_number(sub_dir: str, prefix: str) -> int:
+    """Tentukan nomor trial berikutnya secara otomatis berdasarkan file eksisting."""
+    if not os.path.isdir(sub_dir):
+        return 1
+    existing = glob.glob(os.path.join(sub_dir, f"{prefix}_t*.csv"))
+    max_n = 0
+    for fp in existing:
+        m = re.search(r"_t(\d+)_", os.path.basename(fp))
+        if m:
+            max_n = max(max_n, int(m.group(1)))
+    return max_n + 1
+
+
+def confirm_invalid_retry(csv_path: str, reasons) -> bool:
+    """Peringatkan jika trial tidak memenuhi kriteria protokol; tawarkan hapus & ulang."""
+    print("\n" + "!" * 70)
+    print(" ⚠️ PERINGATAN KUALITAS DATA TRIAL (POTENSI TIDAK VALID):")
+    for r in reasons:
+        print(f"    - {r}")
+    print("!" * 70)
+    ans = input("Hapus CSV gagal ini & ULANGI trial sekarang? (y/n, default y): ").strip().lower()
+    if ans != "n":
+        try:
+            if os.path.exists(csv_path):
+                os.remove(csv_path)
+                print(f"   🗑️ File dihapus: {os.path.basename(csv_path)} — mengulang trial...")
+        except OSError:
+            pass
+        return True
+    return False
+
+
+def wait_next_trial(cur_idx: int, total_runs: int) -> bool:
+    if cur_idx >= total_runs:
+        return False
+    ans = input(f"\n➡️ Tekan ENTER untuk lanjut ke pengulangan {cur_idx + 1}/{total_runs} (atau ketik 'q' untuk berhenti): ").strip().lower()
+    return ans != "q"
+
+
 if HAS_ROS2:
     class BehaviorTestNode(Node):
         def __init__(self):
-            super().__init__("behavior_test_node")
+            super().__init__("behavior_test_node_v2")
 
             self.lock = threading.Lock()
             self.human_info = {}
@@ -158,7 +214,6 @@ if HAS_ROS2:
             self.odom_yaw = 0.0
             self.min_scan_range = None
             self.voice_status = {}
-            self.last_delivery_log = ""
 
             self.ts = {
                 "info": 0.0,
@@ -183,7 +238,6 @@ if HAS_ROS2:
             self.create_subscription(Odometry, "/odom", self.on_odom, 10)
             self.create_subscription(LaserScan, "/scan_filtered", self.on_scan, sensor_qos)
             self.create_subscription(String, "/robot_voice/status", self.on_voice_status, 10)
-            self.create_subscription(String, "/amr/delivery_log", self.on_delivery_log, 10)
 
         def on_human_info(self, msg: String):
             try:
@@ -249,10 +303,6 @@ if HAS_ROS2:
             except Exception:
                 pass
 
-        def on_delivery_log(self, msg: String):
-            with self.lock:
-                self.last_delivery_log = msg.data
-
         def get_snapshot(self):
             now = time.time()
             with self.lock:
@@ -277,48 +327,189 @@ if HAS_ROS2:
                     "min_scan_m": min_r,
                     "clearance_m": clearance,
                     "voice": dict(self.voice_status),
-                    "last_log": self.last_delivery_log,
                     "ages": ages,
                     "info_age": ages["info"],
                 }
 
 
 # =============================================================================
-# UJI 1: AKURASI ESTIMASI JARAK MONOKULER & VARIASI TINGGI BADAN
+# UJI 1: DETEKSI MANUSIA & PERFORMA KOMPUTASI EDGE AI (YOLO11n-Pose)
 # =============================================================================
-def run_test_1_distance_accuracy(node, out_dir: str):
-    sub_dir = os.path.join(out_dir, "uji1_jarak")
+def run_test_1_edge_ai(node, out_dir: str):
+    sub_dir = os.path.join(out_dir, "uji1_edge_ai")
     os.makedirs(sub_dir, exist_ok=True)
 
-    print("\n" + "=" * 70)
-    print(" 📏 UJI 1: AKURASI ESTIMASI JARAK MONOKULER & VARIASI TINGGI BADAN")
-    print("=" * 70)
-    subject = input("Nama/label subjek (mis. Subjek_A_170cm): ").strip() or "subjek_ref"
-    height_cm = input_float("Tinggi badan subjek (cm)", 170.0)
-    duration = input_float("Durasi perekaman per titik jarak (detik)", 5.0)
+    modes = {
+        "1": ("terang", "Pencahayaan Terang Standar (Subjek Berdiri, 10 dtk / 100 frame)"),
+        "2": ("beban_terpadu", "Beban Komputasi Terpadu (Deteksi + Tracking + Aktivitas + FSM)"),
+        "3": ("redup", "Pencahayaan Redup / Low-Light (Opsional Pengecekan Batas)"),
+    }
 
-    session_summary = []
+    print("\n" + "=" * 72)
+    print(" ⚡ UJI 1: DETEKSI MANUSIA & PERFORMA KOMPUTASI EDGE AI (TARGET 5 TRIAL)")
+    for k, (slug, desc) in modes.items():
+        n_done = count_existing_trials(sub_dir, f"uji1_edge_{slug}")
+        print(f"  [{k}] {slug:14s} [{n_done}/{DEFAULT_TRIALS}] — {desc}")
+    print("=" * 72)
 
-    while True:
-        d_true = input_float("\nMasukkan jarak ground truth meteran (m, mis. 1.0 / 1.5 / 2.0 / 3.0 / 4.0)", 2.0)
-        def_zone = expected_zone_from_distance(d_true)
-        exp_zone = input(f"Zona seharusnya [NEAR/MEDIUM/FAR] (default {def_zone}): ").strip().upper() or def_zone
+    ch = input("Pilih kondisi uji (1-3, default 1): ").strip() or "1"
+    if ch not in modes:
+        print("❌ Pilihan tidak valid.")
+        return
 
+    cond, desc = modes[ch]
+    lux_str = input("Intensitas cahaya Lux (opsional, ENTER untuk skip): ").strip()
+    gt_act = input("Aktivitas subjek [STANDING/SITTING/WALKING] (default STANDING): ").strip().upper() or "STANDING"
+    duration = input_float("Durasi per trial (detik)", 10.0)
+    existing_cnt = count_existing_trials(sub_dir, f"uji1_edge_{cond}")
+    rem = max(1, DEFAULT_TRIALS - existing_cnt)
+    n_runs = input_int(f"Jumlah trial yang akan direkam sekarang (sudah ada {existing_cnt}/{DEFAULT_TRIALS})", rem)
+
+    batch_stats = []
+    done_in_session = 0
+    while done_in_session < n_runs:
+        trial_no = next_trial_number(sub_dir, f"uji1_edge_{cond}")
         ts_str = datetime.now().strftime("%Y%m%d_%H%M%S")
-        slug = sanitize_slug(subject)
-        csv_path = os.path.join(sub_dir, f"uji_jarak_{slug}_{d_true:.2f}m_{ts_str}.csv")
+        csv_path = os.path.join(sub_dir, f"uji1_edge_{cond}_t{trial_no}_{ts_str}.csv")
 
-        countdown(3, f"Subjek {subject} ({height_cm:.0f} cm) berdiri di jarak {d_true:.2f} m")
+        countdown(3, f"Uji 1 [{cond}] — Trial #{trial_no} ({done_in_session + 1}/{n_runs})")
         print(f"🔴 MEREKAM SELAMA {duration:.1f} DETIK (10 Hz)...\n")
 
-        dists, ratios_h, abs_errs, rel_errs = [], [], [], []
-        zone_preds = []
+        infers, fps_list, confs = [], [], []
+        detected_cnt, act_ok_cnt, total_cnt = 0, 0, 0
         t_start = time.time()
 
         with open(csv_path, "w", newline="", encoding="utf-8") as f:
             writer = csv.writer(f)
             writer.writerow([
-                "timestamp", "elapsed_s", "subject", "height_cm",
+                "timestamp", "elapsed_s", "trial_no", "lighting_cond", "lux", "gt_activity",
+                "human_detected", "confidence", "pred_activity", "distance_m",
+                "infer_ms", "fps"
+            ])
+            while (time.time() - t_start) < duration:
+                snap = node.get_snapshot()
+                info = snap["info"]
+                elapsed = time.time() - t_start
+                if snap["info_age"] < 1.0 and info:
+                    total_cnt += 1
+                    det = int(info.get("persons", 0)) > 0
+                    conf = info.get("confidence")
+                    act = info.get("activity", "NONE")
+                    dist = info.get("distance_m", "")
+                    inf_ms = float(info.get("infer_ms", 0.0) or 0.0)
+                    fps_v = float(info.get("fps", 0.0) or 0.0)
+
+                    if det:
+                        detected_cnt += 1
+                    if conf is not None:
+                        confs.append(float(conf))
+                    if act == gt_act:
+                        act_ok_cnt += 1
+                    infers.append(inf_ms)
+                    fps_list.append(fps_v)
+
+                    writer.writerow([
+                        round(snap["t"], 3), round(elapsed, 3), trial_no, cond, lux_str, gt_act,
+                        det, conf if conf is not None else "", act, dist, inf_ms, fps_v
+                    ])
+                    print(
+                        f"[T{trial_no} | {elapsed:4.1f}s] Det={str(det):5s} | Conf={str(conf):>5s} "
+                        f"| Act={act:8s} | Infer={inf_ms:4.0f}ms | FPS={fps_v:4.1f}"
+                    )
+                time.sleep(0.1)
+
+        reasons = []
+        if total_cnt < 20:
+            reasons.append(f"Sampel terlalu sedikit ({total_cnt} frame) — cek /human_info.")
+        if cond != "redup" and detected_cnt == 0:
+            reasons.append("Tidak ada manusia terdeteksi (persons = 0 sepanjang rekaman).")
+        if reasons and confirm_invalid_retry(csv_path, reasons):
+            continue
+
+        inf_avg, inf_sd = mean_sd(infers)
+        fps_avg, fps_sd = mean_sd(fps_list)
+        conf_avg, _ = mean_sd(confs)
+        det_rate = (detected_cnt / max(total_cnt, 1)) * 100.0
+        act_acc = (act_ok_cnt / max(total_cnt, 1)) * 100.0
+        batch_stats.append((trial_no, total_cnt, det_rate, conf_avg, inf_avg, fps_avg))
+
+        print("\n" + "-" * 72)
+        print(f" 📊 TRIAL #{trial_no} SELESAI ({total_cnt} frame) — {os.path.basename(csv_path)}")
+        print(f"    Detection Rate : {det_rate:.1f}% | Confidence : {conf_avg:.3f} | Akurasi {gt_act}: {act_acc:.1f}%")
+        print(f"    Inferensi      : {inf_avg:.2f} ± {inf_sd:.2f} ms | Throughput : {fps_avg:.2f} ± {fps_sd:.2f} FPS")
+        print("-" * 72)
+
+        done_in_session += 1
+        if not wait_next_trial(done_in_session, n_runs):
+            break
+
+    if batch_stats:
+        print("\n" + "=" * 72)
+        print(f" 📋 REKAP SESI UJI 1 [{cond}] ({len(batch_stats)} Trial):")
+        for r in batch_stats:
+            print(f"    Trial #{r[0]}: N={r[1]:3d} | Det={r[2]:5.1f}% | Conf={r[3]:.3f} | Infer={r[4]:5.2f} ms | FPS={r[5]:5.2f}")
+        print(f" ➡️ Rata-rata: Det={statistics.mean(r[2] for r in batch_stats):.1f}% | "
+              f"Conf={statistics.mean(r[3] for r in batch_stats):.3f} | "
+              f"Infer={statistics.mean(r[4] for r in batch_stats):.2f} ms | "
+              f"FPS={statistics.mean(r[5] for r in batch_stats):.2f}")
+        print("=" * 72)
+
+
+# =============================================================================
+# UJI 2: AKURASI ESTIMASI JARAK MONOKULAR & KLASIFIKASI ZONA KEDEKATAN
+# =============================================================================
+def run_test_2_distance_accuracy(node, out_dir: str):
+    sub_dir = os.path.join(out_dir, "uji2_jarak")
+    os.makedirs(sub_dir, exist_ok=True)
+
+    dist_presets = [1.50, 2.00, 2.50, 3.00, 3.50]
+
+    print("\n" + "=" * 72)
+    print(" 📏 UJI 2: AKURASI ESTIMASI JARAK MONOKULAR & ZONA (TARGET 5 TRIAL/TITIK)")
+    for i, d_val in enumerate(dist_presets, 1):
+        prefix = f"uji2_jarak_{d_val:.2f}m"
+        n_done = count_existing_trials(sub_dir, prefix)
+        print(f"  [{i}] Jarak {d_val:.2f} m (Zona {expected_zone_from_distance(d_val):6s}) — [{n_done}/{DEFAULT_TRIALS}]")
+    print("  [6] Titik jarak kustom (input manual)")
+    print("=" * 72)
+
+    ch = input("Pilih titik jarak (1-6): ").strip()
+    if ch in ("1", "2", "3", "4", "5"):
+        d_true = dist_presets[int(ch) - 1]
+    elif ch == "6":
+        d_true = input_float("Masukkan jarak ground truth meteran (m)", 2.0)
+    else:
+        print("❌ Pilihan tidak valid.")
+        return
+
+    subject = sanitize_slug(input("Label subjek (default rifdah_160cm): ").strip() or "rifdah_160cm")
+    height_cm = input_float("Tinggi badan subjek (cm)", 160.0)
+    def_zone = expected_zone_from_distance(d_true)
+    exp_zone = input(f"Zona seharusnya [NEAR/MEDIUM/FAR] (default {def_zone}): ").strip().upper() or def_zone
+    duration = input_float("Durasi perekaman per trial (detik)", 5.0)
+
+    prefix = f"uji2_jarak_{d_true:.2f}m"
+    existing_cnt = count_existing_trials(sub_dir, prefix)
+    rem = max(1, DEFAULT_TRIALS - existing_cnt)
+    n_runs = input_int(f"Jumlah trial direkam sekarang (sudah ada {existing_cnt}/{DEFAULT_TRIALS})", rem)
+
+    batch_stats = []
+    done_in_session = 0
+    while done_in_session < n_runs:
+        trial_no = next_trial_number(sub_dir, prefix)
+        ts_str = datetime.now().strftime("%Y%m%d_%H%M%S")
+        csv_path = os.path.join(sub_dir, f"{prefix}_t{trial_no}_{subject}_{ts_str}.csv")
+
+        countdown(3, f"Subjek {subject} di jarak {d_true:.2f} m — Trial #{trial_no} ({done_in_session + 1}/{n_runs})")
+        print(f"🔴 MEREKAM SELAMA {duration:.1f} DETIK (10 Hz)...\n")
+
+        dists, ratios_h, abs_errs, rel_errs, zone_preds = [], [], [], [], []
+        t_start = time.time()
+
+        with open(csv_path, "w", newline="", encoding="utf-8") as f:
+            writer = csv.writer(f)
+            writer.writerow([
+                "timestamp", "elapsed_s", "trial_no", "subject", "height_cm",
                 "true_distance_m", "ratio_h", "ratio_active", "est_distance_m",
                 "abs_error_m", "rel_error_pct", "expected_zone", "pred_zone",
                 "in_corridor", "confidence"
@@ -339,12 +530,11 @@ def run_test_1_distance_accuracy(node, out_dir: str):
                     err_rel = (err_abs / max(d_true, 1e-6)) * 100.0
 
                     writer.writerow([
-                        round(snap["t"], 3), round(elapsed, 3), subject, height_cm,
+                        round(snap["t"], 3), round(elapsed, 3), trial_no, subject, height_cm,
                         round(d_true, 3), r_h, r_act, round(d_est, 3),
                         round(err_abs, 4), round(err_rel, 2), exp_zone, z_pred,
                         in_corr, conf
                     ])
-
                     dists.append(d_est)
                     if r_h is not None:
                         ratios_h.append(float(r_h))
@@ -353,73 +543,66 @@ def run_test_1_distance_accuracy(node, out_dir: str):
                     zone_preds.append(z_pred)
 
                     print(
-                        f"[{elapsed:4.1f}s] d_true={d_true:.2f}m | d_est={d_est:.2f}m "
+                        f"[T{trial_no} | {elapsed:4.1f}s] d_true={d_true:.2f}m | d_est={d_est:.2f}m "
                         f"| err={err_abs*100:4.1f}cm ({err_rel:4.1f}%) | h/H={r_h} | Zona={z_pred}"
                     )
                 time.sleep(0.1)
 
-        if not dists:
-            print("❌ Tidak ada data estimasi jarak valid! Pastikan manusia di koridor & human_awareness_node aktif.")
-        else:
-            d_mean, d_sd = mean_sd(dists)
-            rh_mean, _ = mean_sd(ratios_h)
-            mae = statistics.mean(abs_errs)
-            rmse = math.sqrt(sum(e * e for e in abs_errs) / len(abs_errs))
-            mean_rel = statistics.mean(rel_errs)
-            zone_acc = (sum(1 for z in zone_preds if z == exp_zone) / len(zone_preds)) * 100.0
-            dom_zone = Counter(zone_preds).most_common(1)[0][0]
+        reasons = []
+        if len(dists) < 15:
+            reasons.append(f"Sampel jarak valid terlalu sedikit ({len(dists)} frame). Pastikan subjek berada di tengah koridor.")
+        if reasons and confirm_invalid_retry(csv_path, reasons):
+            continue
 
-            session_summary.append((d_true, rh_mean, d_mean, d_sd, mae, rmse, mean_rel, exp_zone, dom_zone, zone_acc))
-            print("\n" + "-" * 70)
-            print(f" 📊 HASIL TITIK d_true = {d_true:.2f} m ({len(dists)} sampel)")
-            print(f"    h/H Rata-rata       : {rh_mean:.3f}")
-            print(f"    Estimasi Mean ± SD  : {d_mean:.3f} ± {d_sd:.3f} m")
-            print(f"    MAE / RMSE          : {mae:.3f} m ({mae*100:.1f} cm) / {rmse:.3f} m")
-            print(f"    Error Relatif       : {mean_rel:.2f}%")
-            print(f"    Ketepatan Zona      : {dom_zone} ({zone_acc:.1f}% cocok dgn {exp_zone})")
-            print(f"    CSV Tersimpan       : {csv_path}")
-            print("-" * 70)
+        d_mean, d_sd = mean_sd(dists)
+        rh_mean, _ = mean_sd(ratios_h)
+        mae = statistics.mean(abs_errs)
+        rmse = math.sqrt(sum(e * e for e in abs_errs) / len(abs_errs))
+        mape = statistics.mean(rel_errs)
+        zone_acc = (sum(1 for z in zone_preds if z == exp_zone) / len(zone_preds)) * 100.0
+        batch_stats.append((trial_no, len(dists), d_mean, mae, rmse, mape, zone_acc))
 
-        again = input("Lanjut titik jarak berikutnya untuk subjek ini? (y/n): ").strip().lower()
-        if again != "y":
+        print("\n" + "-" * 72)
+        print(f" 📊 TRIAL #{trial_no} ({d_true:.2f} m, N={len(dists)}) — {os.path.basename(csv_path)}")
+        print(f"    d_est={d_mean:.3f} ± {d_sd:.3f} m | h/H={rh_mean:.3f} | MAE={mae:.3f} m | MAPE={mape:.2f}% | Zona={zone_acc:.1f}%")
+        print("-" * 72)
+
+        done_in_session += 1
+        if not wait_next_trial(done_in_session, n_runs):
             break
 
-    if session_summary:
-        print("\n" + "=" * 70)
-        print(f" 📋 REKAP UJI 1 — SUBJEK: {subject} ({height_cm:.0f} cm)")
-        print(" d_true |  h/H  |  d_est ± SD   |  MAE(m) | RMSE(m) | Err(%) | Zona (Acc%)")
-        for row in session_summary:
-            print(
-                f"  {row[0]:4.2f}m | {row[1]:5.3f} | {row[2]:.2f} ± {row[3]:.2f}m "
-                f"|  {row[4]:5.3f}  |  {row[5]:5.3f}  | {row[6]:5.1f}% | {row[8]} ({row[9]:.0f}%)"
-            )
-        overall_mae = statistics.mean(r[4] for r in session_summary)
-        overall_rmse = math.sqrt(statistics.mean(r[5] ** 2 for r in session_summary))
-        overall_rel = statistics.mean(r[6] for r in session_summary)
-        print(f" ➡️ Gabungan: MAE = {overall_mae:.3f} m | RMSE = {overall_rmse:.3f} m | Err = {overall_rel:.2f}%")
-        print("=" * 70)
+    if batch_stats:
+        print("\n" + "=" * 72)
+        print(f" 📋 REKAP SESI UJI 2 — JARAK {d_true:.2f} m ({len(batch_stats)} Trial):")
+        for r in batch_stats:
+            print(f"    Trial #{r[0]}: N={r[1]:2d} | d_est={r[2]:.3f}m | MAE={r[3]:.3f}m | RMSE={r[4]:.3f}m | MAPE={r[5]:5.2f}% | Zona={r[6]:5.1f}%")
+        print(f" ➡️ Gabungan: MAE={statistics.mean(r[3] for r in batch_stats):.3f} m | "
+              f"MAPE={statistics.mean(r[5] for r in batch_stats):.2f}% | "
+              f"Zona={statistics.mean(r[6] for r in batch_stats):.1f}%")
+        print("=" * 72)
 
 
 # =============================================================================
-# UJI 2: SELEKTIVITAS FILTER KORIDOR TENGAH (IN VS OUTSIDE CORRIDOR)
+# UJI 3: SELEKTIVITAS FILTER KORIDOR TENGAH (IN VS OUTSIDE CORRIDOR)
 # =============================================================================
-def run_test_2_corridor_selectivity(node, out_dir: str):
-    sub_dir = os.path.join(out_dir, "uji2_koridor")
+def run_test_3_corridor_selectivity(node, out_dir: str):
+    sub_dir = os.path.join(out_dir, "uji3_koridor")
     os.makedirs(sub_dir, exist_ok=True)
 
     presets = {
-        "1": ("tengah_medium", True, "REDUCED_SPEED", "Tengah Koridor (jarak MEDIUM ~2.2m)"),
-        "2": ("tengah_near", True, "SAFE_STOP", "Tengah Koridor (jarak NEAR ~1.3m)"),
-        "3": ("luar_kiri_medium", False, "NORMAL", "Di Luar Koridor Kiri (jarak ~2.2m)"),
-        "4": ("luar_kanan_medium", False, "NORMAL", "Di Luar Koridor Kanan (jarak ~2.2m)"),
-        "5": ("luar_samping_near", False, "NORMAL", "Di Luar Koridor Samping Dekat (~1.3m)"),
+        "1": ("dalam_near", True, "SAFE_STOP", "Dalam Koridor Tengah (NEAR ~1.5m)"),
+        "2": ("dalam_medium", True, "REDUCED_SPEED", "Dalam Koridor Tengah (MEDIUM ~2.2m)"),
+        "3": ("luar_kiri", False, "NORMAL", "Di Luar Koridor Kiri (~2.2m)"),
+        "4": ("luar_kanan", False, "NORMAL", "Di Luar Koridor Kanan (~2.2m)"),
+        "5": ("luar_samping_near", False, "NORMAL", "Di Luar Koridor Samping Dekat (~1.5m, opsional)"),
     }
 
-    print("\n" + "=" * 70)
-    print(" 🎯 UJI 2: SELEKTIVITAS FILTER KORIDOR TENGAH (SPATIAL FILTERING)")
-    for k, (_, exp_in, exp_st, desc) in presets.items():
-        print(f"  [{k}] {desc} -> target_in_corridor={exp_in}, FSM={exp_st}")
-    print("=" * 70)
+    print("\n" + "=" * 72)
+    print(" 🎯 UJI 3: SELEKTIVITAS FILTER KORIDOR TENGAH (TARGET 5 TRIAL/POSISI)")
+    for k, (slug, exp_in, exp_st, desc) in presets.items():
+        n_done = count_existing_trials(sub_dir, f"uji3_koridor_{slug}")
+        print(f"  [{k}] {slug:18s} [{n_done}/{DEFAULT_TRIALS}] — {desc} -> FSM={exp_st}")
+    print("=" * 72)
 
     ch = input("Pilih skenario (1-5): ").strip()
     if ch not in presets:
@@ -427,740 +610,579 @@ def run_test_2_corridor_selectivity(node, out_dir: str):
         return
 
     label, exp_in_corr, exp_state, desc = presets[ch]
-    duration = input_float("Durasi perekaman (detik)", 5.0)
+    duration = input_float("Durasi per trial (detik)", 5.0)
+    prefix = f"uji3_koridor_{label}"
+    existing_cnt = count_existing_trials(sub_dir, prefix)
+    rem = max(1, DEFAULT_TRIALS - existing_cnt)
+    n_runs = input_int(f"Jumlah trial direkam sekarang (sudah ada {existing_cnt}/{DEFAULT_TRIALS})", rem)
 
-    ts_str = datetime.now().strftime("%Y%m%d_%H%M%S")
-    csv_path = os.path.join(sub_dir, f"uji_koridor_{label}_{ts_str}.csv")
+    batch_stats = []
+    done_in_session = 0
+    while done_in_session < n_runs:
+        trial_no = next_trial_number(sub_dir, prefix)
+        ts_str = datetime.now().strftime("%Y%m%d_%H%M%S")
+        csv_path = os.path.join(sub_dir, f"{prefix}_t{trial_no}_{ts_str}.csv")
 
-    countdown(3, desc)
-    print(f"🔴 MEREKAM SELAMA {duration:.1f} DETIK (10 Hz)...\n")
+        countdown(3, f"{desc} — Trial #{trial_no} ({done_in_session + 1}/{n_runs})")
+        print(f"🔴 MEREKAM SELAMA {duration:.1f} DETIK (10 Hz)...\n")
 
-    records = []
-    t_start = time.time()
+        records = []
+        t_start = time.time()
 
-    with open(csv_path, "w", newline="", encoding="utf-8") as f:
-        writer = csv.writer(f)
-        writer.writerow([
-            "timestamp", "elapsed_s", "scenario", "expected_in_corridor",
-            "expected_state", "persons_total", "corridor_persons",
-            "target_in_corridor", "distance_m", "fsm_state", "human_status"
-        ])
-        while (time.time() - t_start) < duration:
-            snap = node.get_snapshot()
-            info = snap["info"]
-            elapsed = time.time() - t_start
-            if snap["info_age"] < 1.0 and info:
-                n_p = int(info.get("persons", 0))
-                n_c = int(info.get("corridor_persons", 0))
-                in_c = bool(info.get("target_in_corridor", False))
-                dist = info.get("distance_m", "")
-                st = snap["state"]
-                h_status = snap["status"]
+        with open(csv_path, "w", newline="", encoding="utf-8") as f:
+            writer = csv.writer(f)
+            writer.writerow([
+                "timestamp", "elapsed_s", "trial_no", "scenario", "expected_in_corridor",
+                "expected_state", "persons_total", "corridor_persons",
+                "target_in_corridor", "distance_m", "fsm_state", "human_status"
+            ])
+            while (time.time() - t_start) < duration:
+                snap = node.get_snapshot()
+                info = snap["info"]
+                elapsed = time.time() - t_start
+                if snap["info_age"] < 1.0 and info:
+                    n_p = int(info.get("persons", 0))
+                    n_c = int(info.get("corridor_persons", 0))
+                    in_c = bool(info.get("target_in_corridor", False))
+                    dist = info.get("distance_m", "")
+                    st = snap["state"]
+                    h_status = snap["status"]
 
-                writer.writerow([
-                    round(snap["t"], 3), round(elapsed, 3), label, exp_in_corr,
-                    exp_state, n_p, n_c, in_c, dist, st, h_status
-                ])
-                records.append((in_c, st, n_p))
-                print(
-                    f"[{elapsed:4.1f}s] Persons={n_p} | InCorr={str(in_c):5s} ({n_c}) "
-                    f"| Dist={str(dist):>5s}m | FSM={st}"
-                )
-            time.sleep(0.1)
+                    writer.writerow([
+                        round(snap["t"], 3), round(elapsed, 3), trial_no, label, exp_in_corr,
+                        exp_state, n_p, n_c, in_c, dist, st, h_status
+                    ])
+                    records.append((in_c, st, n_p))
+                    print(
+                        f"[T{trial_no} | {elapsed:4.1f}s] Persons={n_p} | InCorr={str(in_c):5s} ({n_c}) "
+                        f"| Dist={str(dist):>5s}m | FSM={st}"
+                    )
+                time.sleep(0.1)
 
-    if not records:
-        print("❌ Tidak ada data dari /human_info!")
-        return
+        reasons = []
+        if len(records) < 15:
+            reasons.append(f"Sampel terlalu sedikit ({len(records)} frame).")
+        if records and max(r[2] for r in records) == 0:
+            reasons.append("Manusia tidak terlihat kamera sama sekali (persons = 0).")
+        if reasons and confirm_invalid_retry(csv_path, reasons):
+            continue
 
-    n_tot = len(records)
-    in_true_pct = (sum(1 for r in records if r[0]) / n_tot) * 100.0
-    state_ok_pct = (sum(1 for r in records if r[1] == exp_state) / n_tot) * 100.0
-    st_dist = dict(Counter(r[1] for r in records))
+        n_tot = len(records)
+        corr_ok_pct = (sum(1 for r in records if r[0] == exp_in_corr) / n_tot) * 100.0
+        state_ok_pct = (sum(1 for r in records if r[1] == exp_state) / n_tot) * 100.0
+        batch_stats.append((trial_no, n_tot, corr_ok_pct, state_ok_pct))
 
-    print("\n" + "=" * 70)
-    print(f" 📊 HASIL UJI 2 KORIDOR: {desc}")
-    print(f"    Total Sampel              : {n_tot}")
-    print(f"    in_corridor = True        : {in_true_pct:.1f}%")
-    if exp_in_corr:
-        print(f"    True Positive Rate (TPR)  : {in_true_pct:.1f}%")
-    else:
-        false_alarm_pct = (sum(1 for r in records if r[1] != "NORMAL") / n_tot) * 100.0
-        print(f"    False Alarm Rate (!NORMAL): {false_alarm_pct:.1f}%")
-    print(f"    Kecocokan State ({exp_state:13s}): {state_ok_pct:.1f}%")
-    print(f"    Distribusi State FSM      : {st_dist}")
-    print(f"    CSV Tersimpan             : {csv_path}")
-    print("=" * 70)
+        print("\n" + "-" * 72)
+        print(f" 📊 TRIAL #{trial_no} ({label}, N={n_tot}) — {os.path.basename(csv_path)}")
+        print(f"    Akurasi Koridor : {corr_ok_pct:.1f}% | Kecocokan FSM ({exp_state}): {state_ok_pct:.1f}%")
+        print("-" * 72)
+
+        done_in_session += 1
+        if not wait_next_trial(done_in_session, n_runs):
+            break
+
+    if batch_stats:
+        print("\n" + "=" * 72)
+        print(f" 📋 REKAP SESI UJI 3 [{label}] ({len(batch_stats)} Trial):")
+        for r in batch_stats:
+            print(f"    Trial #{r[0]}: N={r[1]:2d} | Akurasi Koridor={r[2]:5.1f}% | FSM OK={r[3]:5.1f}%")
+        print(f" ➡️ Rata-rata: Koridor={statistics.mean(r[2] for r in batch_stats):.1f}% | FSM={statistics.mean(r[3] for r in batch_stats):.1f}%")
+        print("=" * 72)
 
 
 # =============================================================================
-# UJI 3: AKURASI KLASIFIKASI AKTIVITAS, ARAH, EGO-MOTION & MULTI-PERSON
+# UJI 4: AKURASI KLASIFIKASI AKTIVITAS, ARAH, EGO-MOTION & MULTI-PERSON
 # =============================================================================
-def run_test_3_activity_accuracy(node, out_dir: str):
-    sub_dir = os.path.join(out_dir, "uji3_aktivitas")
+def run_test_4_activity_accuracy(node, out_dir: str):
+    sub_dir = os.path.join(out_dir, "uji4_aktivitas")
     os.makedirs(sub_dir, exist_ok=True)
 
     scenarios = {
-        "1": ("STANDING", "STATIONARY", "static", "Berdiri diam di depan kamera (robot diam)"),
-        "2": ("WALKING", "OPPOSITE_DIRECTION", "static", "Berjalan mendekati / berlawanan arah robot"),
-        "3": ("WALKING", "SAME_DIRECTION", "static", "Berjalan menjauh / searah robot"),
-        "4": ("SITTING", "STATIONARY", "static", "Duduk di kursi di depan kamera (robot diam)"),
-        "5": ("STANDING", "STATIONARY", "ego_motion", "EGO-MOTION: Berdiri diam saat robot melaju maju"),
-        "6": ("SITTING", "STATIONARY", "ego_motion", "EGO-MOTION: Duduk di kursi saat robot melaju maju"),
-        "7": ("MULTI_PERSON", "ANY", "multi_person", "MULTI-PERSON: Mis. 1 duduk + 1 berdiri/berjalan di koridor"),
+        "1": ("static_standing", "STANDING", "STATIONARY", "static", "Berdiri diam di depan kamera (robot diam)"),
+        "2": ("static_walking_opp", "WALKING", "OPPOSITE_DIRECTION", "static", "Berjalan mendekati / berlawanan arah robot"),
+        "3": ("static_walking_same", "WALKING", "SAME_DIRECTION", "static", "Berjalan menjauh / searah robot"),
+        "4": ("static_sitting", "SITTING", "STATIONARY", "static", "Duduk di kursi di depan kamera (robot diam)"),
+        "5": ("ego_standing", "STANDING", "STATIONARY", "ego_motion", "EGO-MOTION: Berdiri diam saat robot melaju maju"),
+        "6": ("ego_sitting", "SITTING", "STATIONARY", "ego_motion", "EGO-MOTION: Duduk di kursi saat robot melaju maju"),
+        "7": ("multi_person", "STANDING", "ANY", "multi_person", "MULTI-PERSON (2 orang): 1 duduk + 1 berdiri/berjalan di koridor"),
     }
 
-    print("\n" + "=" * 70)
-    print(" 📋 UJI 3: AKURASI KLASIFIKASI AKTIVITAS, ARAH, EGO-MOTION & MULTI-PERSON")
-    for k, (act, dr, tag, desc) in scenarios.items():
-        print(f"  [{k}] {act:12s} ({dr:18s}) -> {desc}")
-    print("=" * 70)
+    print("\n" + "=" * 72)
+    print(" 🧍 UJI 4: KLASIFIKASI AKTIVITAS, ARAH, EGO-MOTION & MULTI-PERSON (5 TRIAL)")
+    for k, (slug, act, dr, tag, desc) in scenarios.items():
+        n_done = count_existing_trials(sub_dir, f"uji4_act_{slug}")
+        print(f"  [{k}] {slug:20s} [{n_done}/{DEFAULT_TRIALS}] — {desc}")
+    print("=" * 72)
 
-    choice = input("Masukkan pilihan (1-7): ").strip()
+    choice = input("Pilih skenario (1-7): ").strip()
     if choice not in scenarios:
         print("❌ Pilihan tidak valid.")
         return
 
-    gt_activity, gt_dir, tag, desc = scenarios[choice]
+    slug, gt_activity, gt_dir, tag, desc = scenarios[choice]
     exp_fsm_multi = None
-    if gt_activity == "MULTI_PERSON":
-        gt_activity = input("Aktivitas target kritis yang diharapkan [STANDING/WALKING/SITTING] (default STANDING): ").strip().upper() or "STANDING"
-        exp_fsm_multi = input("State FSM yang diharapkan [NORMAL/REDUCED_SPEED/SAFE_STOP] (default SAFE_STOP): ").strip().upper() or "SAFE_STOP"
+    if tag == "multi_person":
+        gt_activity = input("Aktivitas target kritis [STANDING/WALKING/SITTING] (default STANDING): ").strip().upper() or "STANDING"
+        exp_fsm_multi = input("State FSM diharapkan [NORMAL/REDUCED_SPEED/SAFE_STOP] (default SAFE_STOP): ").strip().upper() or "SAFE_STOP"
 
-    duration = input_float("Durasi perekaman (detik)", 5.0)
+    duration = input_float("Durasi per trial (detik)", 5.0)
     steady_start_s = input_float("Mulai hitung fase steady-state dari detik ke-", 1.0)
+    prefix = f"uji4_act_{slug}"
+    existing_cnt = count_existing_trials(sub_dir, prefix)
+    rem = max(1, DEFAULT_TRIALS - existing_cnt)
+    n_runs = input_int(f"Jumlah trial direkam sekarang (sudah ada {existing_cnt}/{DEFAULT_TRIALS})", rem)
 
-    ts_str = datetime.now().strftime("%Y%m%d_%H%M%S")
-    csv_path = os.path.join(sub_dir, f"uji_aktivitas_{tag}_{gt_activity.lower()}_{ts_str}.csv")
+    batch_stats = []
+    done_in_session = 0
+    while done_in_session < n_runs:
+        trial_no = next_trial_number(sub_dir, prefix)
+        ts_str = datetime.now().strftime("%Y%m%d_%H%M%S")
+        csv_path = os.path.join(sub_dir, f"{prefix}_t{trial_no}_{ts_str}.csv")
 
-    countdown(3, desc)
-    print(f"🔴 MEREKAM SELAMA {duration:.1f} DETIK (10 Hz)...\n")
+        countdown(3, f"{desc} — Trial #{trial_no} ({done_in_session + 1}/{n_runs})")
+        print(f"🔴 MEREKAM SELAMA {duration:.1f} DETIK (10 Hz)...\n")
 
-    records = []
-    t_start = time.time()
+        records = []
+        t_start = time.time()
 
-    with open(csv_path, "w", newline="", encoding="utf-8") as f:
-        writer = csv.writer(f)
-        writer.writerow([
-            "timestamp", "elapsed_s", "mode_tag", "gt_activity", "gt_direction",
-            "pred_activity", "pred_direction", "speed_m_s", "robot_v_odom",
-            "distance_m", "in_corridor", "n_persons", "corridor_persons",
-            "fsm_state", "infer_ms", "fps"
-        ])
+        with open(csv_path, "w", newline="", encoding="utf-8") as f:
+            writer = csv.writer(f)
+            writer.writerow([
+                "timestamp", "elapsed_s", "trial_no", "mode_tag", "gt_activity", "gt_direction",
+                "pred_activity", "pred_direction", "speed_m_s", "robot_v_odom",
+                "distance_m", "in_corridor", "n_persons", "corridor_persons",
+                "fsm_state", "infer_ms", "fps"
+            ])
+            while (time.time() - t_start) < duration:
+                snap = node.get_snapshot()
+                info = snap["info"]
+                if snap["info_age"] < 1.0 and info:
+                    p_act = info.get("activity", "NONE")
+                    p_dir = info.get("direction", "UNKNOWN")
+                    p_spd = float(info.get("speed_m_s", 0.0) or 0.0)
+                    rob_v = float(info.get("robot_v_odom", snap["odom_v"]) or 0.0)
+                    dist = info.get("distance_m", "")
+                    in_corr = bool(info.get("target_in_corridor", False))
+                    n_p = int(info.get("persons", 0))
+                    n_c = int(info.get("corridor_persons", 0))
+                    state = snap["state"]
+                    infer = float(info.get("infer_ms", 0) or 0)
+                    fps = float(info.get("fps", 0) or 0)
+                    elapsed = time.time() - t_start
 
-        while (time.time() - t_start) < duration:
-            snap = node.get_snapshot()
-            info = snap["info"]
-            if snap["info_age"] < 1.0 and info:
-                p_act = info.get("activity", "NONE")
-                p_dir = info.get("direction", "UNKNOWN")
-                p_spd = float(info.get("speed_m_s", 0.0) or 0.0)
-                rob_v = float(info.get("robot_v_odom", snap["odom_v"]) or 0.0)
-                dist = info.get("distance_m", "")
-                in_corr = bool(info.get("target_in_corridor", False))
-                n_p = int(info.get("persons", 0))
-                n_c = int(info.get("corridor_persons", 0))
-                state = snap["state"]
-                infer = float(info.get("infer_ms", 0) or 0)
-                fps = float(info.get("fps", 0) or 0)
-                elapsed = time.time() - t_start
+                    writer.writerow([
+                        round(snap["t"], 3), round(elapsed, 3), trial_no, tag, gt_activity, gt_dir,
+                        p_act, p_dir, p_spd, round(rob_v, 3), dist, in_corr, n_p, n_c,
+                        state, infer, fps
+                    ])
+                    records.append({
+                        "elapsed": elapsed, "act": p_act, "dir": p_dir,
+                        "spd": p_spd, "rob_v": rob_v, "state": state, "n_p": n_p
+                    })
+                    print(
+                        f"[T{trial_no} | {elapsed:4.1f}s] Pred: {p_act:8s} ({p_dir:18s}) | v_h={p_spd:.2f} "
+                        f"v_rob={rob_v:.2f} | d={str(dist):>5s}m | N={n_p} | FSM={state}"
+                    )
+                time.sleep(0.1)
 
-                writer.writerow([
-                    round(snap["t"], 3), round(elapsed, 3), tag, gt_activity, gt_dir,
-                    p_act, p_dir, p_spd, round(rob_v, 3), dist, in_corr, n_p, n_c,
-                    state, infer, fps
-                ])
-                records.append({
-                    "elapsed": elapsed, "act": p_act, "dir": p_dir,
-                    "spd": p_spd, "rob_v": rob_v, "state": state,
-                    "infer": infer, "fps": fps, "n_p": n_p
-                })
-                print(
-                    f"[{elapsed:4.1f}s] Pred: {p_act:8s} ({p_dir:18s}) | v_h={p_spd:.2f} "
-                    f"v_rob={rob_v:.2f} | Dist={str(dist):>5s}m | N={n_p} | FSM={state}"
-                )
-            time.sleep(0.1)
+        # Validasi kualitas protokol otomatis
+        reasons = []
+        if len(records) < 15:
+            reasons.append(f"Sampel terlalu sedikit ({len(records)} frame).")
+        if records and max(r["n_p"] for r in records) == 0:
+            reasons.append("Tidak ada manusia terdeteksi (n_persons = 0).")
+        if tag == "ego_motion" and records and max(abs(r["rob_v"]) for r in records) < 0.08:
+            reasons.append("Robot belum melaju (max |v_odom| < 0.08 m/s) — protokol ego-motion tidak terpicu!")
+        if tag == "multi_person" and records and max(r["n_p"] for r in records) < 2:
+            reasons.append("Jumlah orang terdeteksi < 2 — pastikan 2 orang berada di dalam FOV kamera.")
+        if reasons and confirm_invalid_retry(csv_path, reasons):
+            continue
 
-    if not records:
-        print("❌ Tidak ada data dari /human_info! Pastikan human_awareness_node.py aktif.")
-        return
-
-    n_total = len(records)
-    act_ok = sum(1 for r in records if r["act"] == gt_activity)
-    act_acc = (act_ok / n_total) * 100.0
-
-    if gt_activity == "WALKING" and gt_dir != "ANY":
-        dir_ok = sum(1 for r in records if r["act"] == gt_activity and r["dir"] == gt_dir)
-        dir_acc = (dir_ok / n_total) * 100.0
-    else:
-        dir_ok, dir_acc = act_ok, act_acc
-
-    steady_recs = [r for r in records if r["elapsed"] >= steady_start_s]
-    if steady_recs:
+        n_total = len(records)
+        act_ok = sum(1 for r in records if r["act"] == gt_activity)
+        act_acc = (act_ok / n_total) * 100.0
         if gt_activity == "WALKING" and gt_dir != "ANY":
-            st_ok = sum(1 for r in steady_recs if r["act"] == gt_activity and r["dir"] == gt_dir)
+            dir_ok = sum(1 for r in records if r["act"] == gt_activity and r["dir"] == gt_dir)
+            dir_acc = (dir_ok / n_total) * 100.0
         else:
-            st_ok = sum(1 for r in steady_recs if r["act"] == gt_activity)
-        steady_acc = (st_ok / len(steady_recs)) * 100.0
-    else:
-        st_ok, steady_acc = 0, 0.0
+            dir_acc = act_acc
 
-    pred_counts = dict(Counter(f"{r['act']}({r['dir']})" for r in records))
-    fsm_counts = dict(Counter(r["state"] for r in records))
-    spd_avg = statistics.mean(r["spd"] for r in records)
-    spd_max = max(r["spd"] for r in records)
-    inf_avg, inf_sd = mean_sd([r["infer"] for r in records])
-    fps_avg, _ = mean_sd([r["fps"] for r in records])
+        steady_recs = [r for r in records if r["elapsed"] >= steady_start_s]
+        if steady_recs:
+            if gt_activity == "WALKING" and gt_dir != "ANY":
+                st_ok = sum(1 for r in steady_recs if r["act"] == gt_activity and r["dir"] == gt_dir)
+            else:
+                st_ok = sum(1 for r in steady_recs if r["act"] == gt_activity)
+            steady_acc = (st_ok / len(steady_recs)) * 100.0
+        else:
+            steady_acc = 0.0
 
-    print("\n" + "=" * 70)
-    print(f" 📊 HASIL UJI 3 AKTIVITAS [{tag}]: {gt_activity} ({gt_dir})")
-    print(f"    Total Sampel                 : {n_total}")
-    print(f"    Akurasi Aktivitas            : {act_acc:.1f}% ({act_ok}/{n_total})")
-    if gt_activity == "WALKING" and gt_dir != "ANY":
-        print(f"    Akurasi Aktivitas + Arah     : {dir_acc:.1f}% ({dir_ok}/{n_total})")
-    print(f"    Akurasi Steady-State (>={steady_start_s:.1f}s): {steady_acc:.1f}% ({st_ok}/{len(steady_recs)})")
-    if exp_fsm_multi:
-        fsm_match = (sum(1 for r in records if r["state"] == exp_fsm_multi) / n_total) * 100.0
-        print(f"    Ketepatan FSM ({exp_fsm_multi:13s}): {fsm_match:.1f}%")
-    print(f"    Kecepatan Manusia Avg / Maks : {spd_avg:.2f} / {spd_max:.2f} m/s")
-    print(f"    Inferensi / FPS              : {inf_avg:.2f} ± {inf_sd:.2f} ms | {fps_avg:.2f} FPS")
-    print(f"    Distribusi Prediksi (CM)     : {pred_counts}")
-    print(f"    Distribusi State FSM         : {fsm_counts}")
-    print(f"    CSV Tersimpan                : {csv_path}")
-    print("=" * 70)
+        batch_stats.append((trial_no, n_total, act_acc, dir_acc, steady_acc))
+        print("\n" + "-" * 72)
+        print(f" 📊 TRIAL #{trial_no} [{slug}] (N={n_total}) — {os.path.basename(csv_path)}")
+        print(f"    Akurasi Aktivitas : {act_acc:.1f}% | Aktivitas+Arah : {dir_acc:.1f}% | Steady (>={steady_start_s:.1f}s) : {steady_acc:.1f}%")
+        if exp_fsm_multi:
+            fsm_match = (sum(1 for r in records if r["state"] == exp_fsm_multi) / n_total) * 100.0
+            print(f"    Ketepatan FSM ({exp_fsm_multi}): {fsm_match:.1f}%")
+        print("-" * 72)
+
+        done_in_session += 1
+        if not wait_next_trial(done_in_session, n_runs):
+            break
+
+    if batch_stats:
+        print("\n" + "=" * 72)
+        print(f" 📋 REKAP SESI UJI 4 [{slug}] ({len(batch_stats)} Trial):")
+        for r in batch_stats:
+            print(f"    Trial #{r[0]}: N={r[1]:2d} | Act={r[2]:5.1f}% | Act+Dir={r[3]:5.1f}% | Steady={r[4]:5.1f}%")
+        print(f" ➡️ Rata-rata: Act={statistics.mean(r[2] for r in batch_stats):.1f}% | "
+              f"Act+Dir={statistics.mean(r[3] for r in batch_stats):.1f}% | "
+              f"Steady={statistics.mean(r[4] for r in batch_stats):.1f}%")
+        print("=" * 72)
 
 
 # =============================================================================
-# UJI 4: STABILITAS FSM (HYSTERESIS, DEBOUNCE & ANTI-CHATTERING)
+# UJI 5: STABILITAS FSM (HYSTERESIS & ASYMMETRIC DEBOUNCE / ANTI-CHATTERING)
 # =============================================================================
-def run_test_4_fsm_stability(node, out_dir: str):
-    sub_dir = os.path.join(out_dir, "uji4_fsm")
+def run_test_5_fsm_stability(node, out_dir: str):
+    sub_dir = os.path.join(out_dir, "uji5_fsm")
     os.makedirs(sub_dir, exist_ok=True)
 
     modes = {
-        "1": ("batas_medium", "Subjek di perbatasan zona MEDIUM (ratio ~0.58-0.62) selama 15s"),
-        "2": ("batas_near", "Subjek di perbatasan zona NEAR (ratio ~0.83-0.87) selama 15s"),
-        "3": ("flicker_oklusi", "Gangguan flicker / oklusi kamera sesaat (1-3 frame hilang)"),
+        "1": ("batas_medium", "Osilasi maju-mundur melewati batas zona MEDIUM (~2.65 m / ratio ~0.60)"),
+        "2": ("batas_near", "Osilasi maju-mundur melewati batas zona NEAR (~1.87 m / ratio ~0.85)"),
     }
 
-    print("\n" + "=" * 70)
-    print(" ⚖️ UJI 4: STABILITAS FSM (HYSTERESIS & DEBOUNCE / ANTI-CHATTERING)")
-    print("    Otomatis membandingkan state FSM AKTUAL vs state MENTAH (tanpa hysteresis/debounce)!")
-    for k, (_, desc) in modes.items():
-        print(f"  [{k}] {desc}")
-    print("=" * 70)
+    print("\n" + "=" * 72)
+    print(" ⚖️ UJI 5: STABILITAS FSM ANTI-CHATTERING (TARGET 5 TRIAL/BATAS)")
+    for k, (slug, desc) in modes.items():
+        n_done = count_existing_trials(sub_dir, f"uji5_fsm_{slug}")
+        print(f"  [{k}] {slug:14s} [{n_done}/{DEFAULT_TRIALS}] — {desc}")
+    print("=" * 72)
 
-    ch = input("Pilih skenario (1-3): ").strip()
+    ch = input("Pilih skenario (1-2): ").strip()
     if ch not in modes:
         print("❌ Pilihan tidak valid.")
         return
 
     label, desc = modes[ch]
-    duration = input_float("Durasi perekaman (detik)", 15.0)
-    ts_str = datetime.now().strftime("%Y%m%d_%H%M%S")
-    csv_path = os.path.join(sub_dir, f"uji_fsm_chattering_{label}_{ts_str}.csv")
+    duration = input_float("Durasi per trial (detik)", 15.0)
+    prefix = f"uji5_fsm_{label}"
+    existing_cnt = count_existing_trials(sub_dir, prefix)
+    rem = max(1, DEFAULT_TRIALS - existing_cnt)
+    n_runs = input_int(f"Jumlah trial direkam sekarang (sudah ada {existing_cnt}/{DEFAULT_TRIALS})", rem)
 
-    countdown(3, desc)
-    print(f"🔴 MEREKAM SELAMA {duration:.1f} DETIK (20 Hz)...\n")
+    batch_stats = []
+    done_in_session = 0
+    while done_in_session < n_runs:
+        trial_no = next_trial_number(sub_dir, prefix)
+        ts_str = datetime.now().strftime("%Y%m%d_%H%M%S")
+        csv_path = os.path.join(sub_dir, f"{prefix}_t{trial_no}_{ts_str}.csv")
 
-    fsm_states, raw_states = [], []
-    t_start = time.time()
+        countdown(3, f"{desc} — Trial #{trial_no} ({done_in_session + 1}/{n_runs})")
+        print(f"🔴 MEREKAM SELAMA {duration:.1f} DETIK (20 Hz)...\n")
 
-    with open(csv_path, "w", newline="", encoding="utf-8") as f:
-        writer = csv.writer(f)
-        writer.writerow([
-            "timestamp", "elapsed_s", "scenario", "ratio_active",
-            "t_med", "t_near", "in_corridor", "zone",
-            "raw_state_no_hyst", "fsm_state_actual", "human_nav_mode"
-        ])
-        while (time.time() - t_start) < duration:
-            snap = node.get_snapshot()
-            info = snap["info"]
-            elapsed = time.time() - t_start
-            if snap["info_age"] < 1.0 and info:
-                ratio = info.get("ratio")
-                t_med = float(info.get("t_med", 0.60) or 0.60)
-                t_near = float(info.get("t_near", 0.85) or 0.85)
-                in_c = bool(info.get("target_in_corridor", False))
-                zone = info.get("zone", "NONE")
-                st_actual = snap["state"]
-                st_raw = raw_state_without_hysteresis(ratio, t_med=t_med, t_near=t_near, in_corridor=in_c)
+        fsm_states, raw_states = [], []
+        t_start = time.time()
 
-                writer.writerow([
-                    round(snap["t"], 3), round(elapsed, 3), label,
-                    ratio if ratio is not None else "",
-                    t_med, t_near, in_c, zone, st_raw, st_actual, snap["nav_mode"]
-                ])
-                fsm_states.append(st_actual)
-                raw_states.append(st_raw)
-                r_str = f"{ratio:.3f}" if ratio is not None else " None"
-                print(f"[{elapsed:5.2f}s] r={r_str} | Zona={zone:6s} | Raw(NoHyst)={st_raw:13s} | FSM_Aktual={st_actual}")
-            time.sleep(0.05)
-
-    if not fsm_states:
-        print("❌ Tidak ada data terekam!")
-        return
-
-    raw_trans = count_state_transitions(raw_states)
-    fsm_trans = count_state_transitions(fsm_states)
-    reduction_pct = ((raw_trans - fsm_trans) / raw_trans * 100.0) if raw_trans > 0 else 0.0
-
-    print("\n" + "=" * 70)
-    print(f" 📊 HASIL UJI 4 STABILITAS FSM: {desc}")
-    print(f"    Total Sampel (20 Hz)                 : {len(fsm_states)}")
-    print(f"    Transisi Tanpa Hysteresis/Debounce   : {raw_trans} kali")
-    print(f"    Transisi Dengan FSM Aktual           : {fsm_trans} kali")
-    print(f"    Reduksi Chattering                   : {reduction_pct:.1f}%")
-    print(f"    Distribusi State FSM Aktual          : {dict(Counter(fsm_states))}")
-    print(f"    CSV Tersimpan                        : {csv_path}")
-    print("=" * 70)
-
-
-# =============================================================================
-# UJI 5: RESPONS DINAMIS KECEPATAN & PENGEREMAN ADAPTIF (20 HZ)
-# =============================================================================
-def run_test_5_dynamic_speed(node, out_dir: str):
-    sub_dir = os.path.join(out_dir, "uji5_respons_dinamis")
-    os.makedirs(sub_dir, exist_ok=True)
-
-    print("\n" + "=" * 70)
-    print(" 🏎️ UJI 5: RESPONS DINAMIS KECEPATAN & PENGEREMAN ROBOT (20 Hz)")
-    print("    Pastikan Arduino, Navigasi/Teleop, & Human Awareness aktif.")
-    print("=" * 70)
-
-    rep_label = sanitize_slug(input("Label repetisi (mis. uji_1, uji_2, dst): ").strip() or "uji_1")
-    duration = input_float("Durasi perekaman (detik)", 20.0)
-
-    ts_str = datetime.now().strftime("%Y%m%d_%H%M%S")
-    csv_path = os.path.join(sub_dir, f"uji_respons_dinamis_{rep_label}_{ts_str}.csv")
-
-    print(f"\n🔴 MEREKAM SELAMA {duration:.1f} DETIK (Tekan Ctrl+C untuk stop cepat)...\n")
-    t_start = time.time()
-
-    reduced_enter_t = None
-    reduced_settled_ms = None
-    safe_stop_t = None
-    brake_cmd_ms = None
-    brake_phys_ms = None
-    suspend_goal_s = None
-    stop_dist_est = None
-    stop_clearance_m = None
-
-    with open(csv_path, "w", newline="", encoding="utf-8") as f:
-        writer = csv.writer(f)
-        writer.writerow([
-            "elapsed_s", "human_state", "human_nav_mode", "activity", "distance_m",
-            "cmd_vel_raw", "cmd_vel_safe", "odom_linear_v", "clearance_m"
-        ])
-
-        try:
+        with open(csv_path, "w", newline="", encoding="utf-8") as f:
+            writer = csv.writer(f)
+            writer.writerow([
+                "timestamp", "elapsed_s", "trial_no", "scenario", "ratio_active",
+                "t_med", "t_near", "in_corridor", "zone",
+                "raw_state_no_hyst", "fsm_state_actual", "human_nav_mode"
+            ])
             while (time.time() - t_start) < duration:
                 snap = node.get_snapshot()
-                elapsed = time.time() - t_start
-                state = snap["state"]
-                nav_mode = snap["nav_mode"]
                 info = snap["info"]
-                act = info.get("activity", "NONE")
-                dist = info.get("distance_m", "")
-                c_in = snap["cmd_in"]
-                c_safe = snap["cmd_safe"]
-                odom_v = snap["odom_v"]
-                clr = snap["clearance_m"]
+                elapsed = time.time() - t_start
+                if snap["info_age"] < 1.0 and info:
+                    ratio = info.get("ratio")
+                    t_med = float(info.get("t_med", 0.60) or 0.60)
+                    t_near = float(info.get("t_near", 0.85) or 0.85)
+                    in_c = bool(info.get("target_in_corridor", False))
+                    zone = info.get("zone", "NONE")
+                    st_actual = snap["state"]
+                    st_raw = raw_state_without_hysteresis(ratio, t_med=t_med, t_near=t_near, in_corridor=in_c)
 
-                writer.writerow([
-                    round(elapsed, 3), state, nav_mode, act, dist,
-                    round(c_in, 3), round(c_safe, 3), round(odom_v, 3),
-                    round(clr, 3) if clr is not None else ""
-                ])
-
-                # 1. Ramping NORMAL -> REDUCED_SPEED (mencapai <= 0.205 m/s)
-                if state == "REDUCED_SPEED" and reduced_enter_t is None and c_safe > 0.25:
-                    reduced_enter_t = snap["t"]
-                if reduced_enter_t is not None and reduced_settled_ms is None and abs(c_safe) <= 0.205:
-                    reduced_settled_ms = (snap["t"] - reduced_enter_t) * 1000.0
-
-                # 2. Reaksi SAFE_STOP -> cmd_safe=0, odom=0, dan suspend goal (cmd_in=0)
-                if state == "SAFE_STOP" and safe_stop_t is None:
-                    safe_stop_t = snap["t"]
-                if safe_stop_t is not None:
-                    if brake_cmd_ms is None and abs(c_safe) < 0.01:
-                        brake_cmd_ms = (snap["t"] - safe_stop_t) * 1000.0
-                    if brake_phys_ms is None and abs(odom_v) < 0.01:
-                        brake_phys_ms = (snap["t"] - safe_stop_t) * 1000.0
-                        stop_dist_est = dist
-                        stop_clearance_m = clr
-                    if suspend_goal_s is None and (snap["t"] - safe_stop_t) > 0.3 and abs(c_in) < 0.01:
-                        suspend_goal_s = snap["t"] - safe_stop_t
-
-                print(
-                    f"[{elapsed:5.2f}s] {state:13s} ({nav_mode:12s}) | cmd_in:{c_in:5.2f} "
-                    f"| cmd_safe:{c_safe:5.2f} | odom:{odom_v:5.2f} m/s | d:{str(dist):>5s}m"
-                )
+                    writer.writerow([
+                        round(snap["t"], 3), round(elapsed, 3), trial_no, label,
+                        ratio if ratio is not None else "",
+                        t_med, t_near, in_c, zone, st_raw, st_actual, snap["nav_mode"]
+                    ])
+                    fsm_states.append(st_actual)
+                    raw_states.append(st_raw)
+                    r_str = f"{ratio:.3f}" if ratio is not None else " None"
+                    print(f"[T{trial_no} | {elapsed:5.2f}s] r={r_str} | Zona={zone:6s} | Raw={st_raw:13s} | FSM={st_actual}")
                 time.sleep(0.05)
-        except KeyboardInterrupt:
-            pass
 
-    actual_meas = input("\nOpsional — masukkan jarak fisik aktual ke manusia saat berhenti (meter, kosongkan jika skip): ").strip()
+        raw_trans = count_state_transitions(raw_states)
+        fsm_trans = count_state_transitions(fsm_states)
+        reasons = []
+        if len(fsm_states) < 50:
+            reasons.append(f"Sampel terlalu sedikit ({len(fsm_states)} frame).")
+        if raw_trans == 0:
+            reasons.append("0 transisi mentah! Subjek tidak melintasi ambang batas zona saat perekaman.")
+        if reasons and confirm_invalid_retry(csv_path, reasons):
+            continue
 
-    print("\n" + "=" * 70)
-    print(f" 📊 RINGKASAN UJI 5 RESPONS DINAMIS ({rep_label})")
-    print(f"    Durasi Ramping 0.45 -> 0.20 m/s        : {f'{reduced_settled_ms:.1f} ms' if reduced_settled_ms is not None else '-'}")
-    print(f"    Waktu Reaksi Rem (SAFE_STOP->cmd=0)    : {f'{brake_cmd_ms:.1f} ms' if brake_cmd_ms is not None else '-'}")
-    print(f"    Waktu Henti Fisik (SAFE_STOP->odom=0)  : {f'{brake_phys_ms:.1f} ms' if brake_phys_ms is not None else '-'}")
-    print(f"    Delay Suspend Goal Nav2 (cmd_raw=0)    : {f'{suspend_goal_s:.2f} s' if suspend_goal_s is not None else '-'}")
-    print(f"    Jarak Estimasi / Clearance saat Stop   : {stop_dist_est} m / {f'{stop_clearance_m:.2f} m' if stop_clearance_m is not None else '-'}")
-    if actual_meas:
-        print(f"    Jarak Fisik Aktual Meteran             : {actual_meas} m")
-    print(f"    CSV Tersimpan                          : {csv_path}")
-    print("=" * 70)
+        red_pct = ((raw_trans - fsm_trans) / raw_trans * 100.0) if raw_trans > 0 else 0.0
+        batch_stats.append((trial_no, raw_trans, fsm_trans, red_pct))
+
+        print("\n" + "-" * 72)
+        print(f" 📊 TRIAL #{trial_no} [{label}] — {os.path.basename(csv_path)}")
+        print(f"    Transisi Raw={raw_trans} | FSM={fsm_trans} | Reduksi Chattering={red_pct:.1f}%")
+        print("-" * 72)
+
+        done_in_session += 1
+        if not wait_next_trial(done_in_session, n_runs):
+            break
+
+    if batch_stats:
+        tot_raw = sum(r[1] for r in batch_stats)
+        tot_fsm = sum(r[2] for r in batch_stats)
+        agg_red = ((tot_raw - tot_fsm) / tot_raw * 100.0) if tot_raw > 0 else 0.0
+        print("\n" + "=" * 72)
+        print(f" 📋 REKAP SESI UJI 5 [{label}] ({len(batch_stats)} Trial):")
+        for r in batch_stats:
+            print(f"    Trial #{r[0]}: Raw={r[1]:2d} | FSM={r[2]:2d} | Reduksi={r[3]:5.1f}%")
+        print(f" ➡️ Agregat: Raw={tot_raw} -> FSM={tot_fsm} | Reduksi Agregat={agg_red:.1f}%")
+        print("=" * 72)
 
 
 # =============================================================================
-# UJI 6: INTEGRASI INTERAKSI SOSIAL 4-FASE, KONTEKSTUAL & FAIL-SAFE
+# UJI 6: RESPONS PEMBATASAN KECEPATAN (/cmd_vel_safe) & SIKLUS FSM 4-FASE
+# (Murni modul Human-Aware Velocity Governor & FSM — tanpa evaluasi lintasan DWA)
 # =============================================================================
-def run_test_6_social_interaction(node, out_dir: str):
-    sub_dir = os.path.join(out_dir, "uji6_interaksi")
+def run_test_6_response_and_fsm_cycle(node, out_dir: str):
+    sub_dir = os.path.join(out_dir, "uji6_respons_interaksi")
     os.makedirs(sub_dir, exist_ok=True)
 
-    cases = {
-        "6a": "STANDING singkat (<5s) lalu minggir -> SAFE_STOP & auto-resume",
-        "6b": "STANDING lama (>15s) -> 4-Fase (0s Stop -> 2s Suspend -> 5s Suara -> 15s Bypass -> +8s Normal)",
-        "6c": "SITTING (duduk di kursi) di jalur -> tetap NORMAL & langsung bypass DWB",
-        "6d": "WALKING SAME_DIRECTION di depan robot -> melambat adaptif tanpa hard-stop",
-        "6e": "WALKING OPPOSITE_DIRECTION berpapasan -> REDUCED -> SAFE_STOP -> lanjut",
-        "6f": "FAIL-SAFE: Matikan kamera / human_awareness_node saat SAFE_STOP (cek timeout 3.0s)",
-        "6g": "FAIL-SAFE: Putus speaker Bluetooth saat navigasi (cek non-blocking)",
+    modes = {
+        "6a": ("6a_pengereman", "Respons Pengereman & Latensi SAFE_STOP (/cmd_vel_safe, 20 Hz)"),
+        "6b": ("6b_wait_singkat", "Interaksi FSM: Manusia di jalur <15 dtk lalu menyingkir -> Auto-Resume"),
+        "6c": ("6c_wait_bypass", "Interaksi FSM: Manusia bertahan >=15 dtk -> WAIT_HUMAN -> BYPASS_HUMAN (<=0.20 m/s)"),
     }
 
-    print("\n" + "=" * 70)
-    print(" 🤝 UJI 6: INTEGRASI INTERAKSI SOSIAL 4-FASE, KONTEKSTUAL & FAIL-SAFE")
-    for k, desc in cases.items():
-        print(f"  [{k}] {desc}")
-    print("=" * 70)
+    print("\n" + "=" * 72)
+    print(" 🛑 UJI 6: RESPONS KECEPATAN (/cmd_vel_safe) & SIKLUS FSM (5 TRIAL/MODE)")
+    for k, (slug, desc) in modes.items():
+        n_done = count_existing_trials(sub_dir, f"uji6_{slug}")
+        print(f"  [{k}] {slug:16s} [{n_done}/{DEFAULT_TRIALS}] — {desc}")
+    print("=" * 72)
 
-    code = input("Pilih kode skenario (6a-6g): ").strip().lower()
-    if code not in cases:
-        print("❌ Kode tidak valid.")
+    code = input("Pilih mode (6a / 6b / 6c): ").strip().lower()
+    if code not in modes:
+        print("❌ Pilihan tidak valid.")
         return
 
-    max_dur = input_float("Durasi maksimum perekaman (detik, bisa stop cepat dgn Ctrl+C)", 45.0)
-    ts_str = datetime.now().strftime("%Y%m%d_%H%M%S")
-    csv_path = os.path.join(sub_dir, f"uji_interaksi_{code}_{ts_str}.csv")
+    slug, desc = modes[code]
+    prefix = f"uji6_{slug}"
+    existing_cnt = count_existing_trials(sub_dir, prefix)
+    rem = max(1, DEFAULT_TRIALS - existing_cnt)
+    n_runs = input_int(f"Jumlah trial direkam sekarang (sudah ada {existing_cnt}/{DEFAULT_TRIALS})", rem)
 
-    print(f"\n🔴 MEREKAM SKENARIO [{code}]: {cases[code]}")
-    print("   Tekan Ctrl+C setelah skenario selesai...\n")
-
-    t_start = time.time()
-    events = {
-        "t_wait_human": None,
-        "t_goal_suspend": None,
-        "t_voice_5s_milestone": None,
-        "t_bypass_start": None,
-        "t_clear_normal": None,
-        "t_failsafe_relax": None,
-    }
-    min_clr = None
-    prev_mode = None
-    state_counts = Counter()
-
-    with open(csv_path, "w", newline="", encoding="utf-8") as f:
-        writer = csv.writer(f)
-        writer.writerow([
-            "elapsed_s", "human_state", "human_nav_mode", "activity", "direction",
-            "distance_m", "cmd_vel_raw", "cmd_vel_safe", "odom_v",
-            "clearance_m", "info_age_s", "voice_connected", "voice_queue"
-        ])
-
-        try:
-            while (time.time() - t_start) < max_dur:
-                snap = node.get_snapshot()
-                elapsed = time.time() - t_start
-                st = snap["state"]
-                mode = snap["nav_mode"]
-                info = snap["info"]
-                act = info.get("activity", "NONE")
-                dr = info.get("direction", "UNKNOWN")
-                dist = info.get("distance_m", "")
-                c_in = snap["cmd_in"]
-                c_safe = snap["cmd_safe"]
-                odom_v = snap["odom_v"]
-                clr = snap["clearance_m"]
-                info_age = snap["info_age"]
-                v_conn = snap["voice"].get("connected", "")
-                v_q = snap["voice"].get("queue_size", 0)
-
-                if clr is not None:
-                    min_clr = clr if min_clr is None else min(min_clr, clr)
-                state_counts[st] += 1
-
-                writer.writerow([
-                    round(elapsed, 3), st, mode, act, dr, dist,
-                    round(c_in, 3), round(c_safe, 3), round(odom_v, 3),
-                    round(clr, 3) if clr is not None else "",
-                    round(info_age, 2), v_conn, v_q
-                ])
-
-                # Deteksi otomatis timestamp fase
-                if (mode == "WAIT_HUMAN" or st == "SAFE_STOP") and events["t_wait_human"] is None:
-                    events["t_wait_human"] = elapsed
-                if events["t_wait_human"] is not None:
-                    dt_wait = elapsed - events["t_wait_human"]
-                    if events["t_goal_suspend"] is None and dt_wait >= 0.5 and abs(c_in) < 0.01:
-                        events["t_goal_suspend"] = elapsed
-                    if events["t_voice_5s_milestone"] is None and (v_q and int(v_q) > 0):
-                        events["t_voice_5s_milestone"] = elapsed
-                    if events["t_bypass_start"] is None and mode == "BYPASS_HUMAN":
-                        events["t_bypass_start"] = elapsed
-                    if events["t_bypass_start"] is not None and events["t_clear_normal"] is None and mode == "NORMAL":
-                        events["t_clear_normal"] = elapsed
-                    if code == "6f" and events["t_failsafe_relax"] is None and info_age >= 2.8 and mode == "NORMAL":
-                        events["t_failsafe_relax"] = elapsed
-
-                if mode != prev_mode:
-                    print(f"  >>> [{elapsed:5.2f}s] PERUBAHAN MODE: {prev_mode} -> {mode} (state={st}, act={act})")
-                    prev_mode = mode
-                elif int(elapsed * 10) % 5 == 0:
-                    print(
-                        f"[{elapsed:5.2f}s] {st:13s} | {mode:12s} | {act:8s} | d={str(dist):>5s}m "
-                        f"| v_safe={c_safe:4.2f} | odom={odom_v:4.2f} | clr={f'{clr:.2f}m' if clr is not None else '-'}"
-                    )
-                time.sleep(0.1)
-        except KeyboardInterrupt:
-            pass
-
-    t0_w = events["t_wait_human"]
-    print("\n" + "=" * 70)
-    print(f" 📊 TIMELINE VERIFIKASI UJI 6 [{code}]: {cases[code]}")
-    if t0_w is not None:
-        print(f"    Fase 1 — Masuk WAIT_HUMAN / SAFE_STOP : t = {t0_w:.2f} s (Δ = 0.00 s)")
-        if events["t_goal_suspend"] is not None:
-            print(f"    Fase 2 — Goal Nav2 Suspended (cmd=0)  : t = {events['t_goal_suspend']:.2f} s (Δ = {events['t_goal_suspend'] - t0_w:.2f} s)")
-        if events["t_voice_5s_milestone"] is not None:
-            print(f"    Fase 3 — Antrean Suara Terdeteksi     : t = {events['t_voice_5s_milestone']:.2f} s (Δ = {events['t_voice_5s_milestone'] - t0_w:.2f} s)")
-        if events["t_bypass_start"] is not None:
-            print(f"    Fase 4 — Masuk BYPASS_HUMAN           : t = {events['t_bypass_start']:.2f} s (Δ = {events['t_bypass_start'] - t0_w:.2f} s)")
-        if events["t_clear_normal"] is not None and events["t_bypass_start"] is not None:
-            print(f"    Fase 5 — Kembali NORMAL pasca-Bypass  : t = {events['t_clear_normal']:.2f} s (durasi bypass = {events['t_clear_normal'] - events['t_bypass_start']:.2f} s)")
-        if events["t_failsafe_relax"] is not None:
-            print(f"    Fail-Safe Timeout -> NORMAL           : t = {events['t_failsafe_relax']:.2f} s")
+    if code == "6a":
+        duration = input_float("Durasi maks per trial (detik, bisa Ctrl+C setelah berhenti)", 20.0)
+        sample_dt = 0.05  # 20 Hz
     else:
-        print("    Tidak ada fase WAIT_HUMAN/SAFE_STOP (sesuai harapan untuk skenario SITTING/NORMAL).")
-    print(f"    Minimum Clearance (D_min)             : {f'{min_clr:.3f} m' if min_clr is not None else '-'}")
-    print(f"    Distribusi State                      : {dict(state_counts)}")
-    print(f"    CSV Tersimpan                         : {csv_path}")
-    print("=" * 70)
+        duration = input_float("Durasi maks per trial (detik, bisa Ctrl+C setelah selesai)", 45.0)
+        sample_dt = 0.10  # 10 Hz
 
+    batch_stats = []
+    done_in_session = 0
+    while done_in_session < n_runs:
+        trial_no = next_trial_number(sub_dir, prefix)
+        ts_str = datetime.now().strftime("%Y%m%d_%H%M%S")
+        csv_path = os.path.join(sub_dir, f"{prefix}_t{trial_no}_{ts_str}.csv")
 
-# =============================================================================
-# UJI 7: KOMPARASI END-TO-END (NAV2 BASELINE VS HUMAN-AWARE ADAPTIF)
-# =============================================================================
-def run_test_7_baseline_vs_adaptive(node, out_dir: str):
-    sub_dir = os.path.join(out_dir, "uji7_komparasi")
-    os.makedirs(sub_dir, exist_ok=True)
+        input(f"\nSiap Uji {code.upper()} — Trial #{trial_no} ({done_in_session + 1}/{n_runs})? Tekan ENTER untuk mulai rekam (Ctrl+C jika selesai lebih cepat)...")
+        print(f"🔴 MEREKAM [{code.upper()} — Trial #{trial_no}] ({int(round(1.0 / sample_dt))} Hz)...\n")
 
-    print("\n" + "=" * 70)
-    print(" 🏆 UJI 7: KOMPARASI NAV2 BASELINE VS HUMAN-AWARE ADAPTIF")
-    print("    Merekam trajektori /odom, clearance /scan_filtered, kecepatan, & state FSM (20 Hz).")
-    print("=" * 70)
+        t_start = time.time()
+        max_cmd_in = 0.0
+        reached_safe_stop = False
+        safe_stop_t = None
+        first_drop_ms = None
+        brake_cmd_ms = None
+        brake_phys_ms = None
+        stop_clearance_m = None
+        min_clr = None
 
-    mode = input("Pilih mode uji [BASELINE / ADAPTIF] (default ADAPTIF): ").strip().upper() or "ADAPTIF"
-    if mode not in ("BASELINE", "ADAPTIF"):
-        print("❌ Mode harus BASELINE atau ADAPTIF.")
-        return
+        t_wait_human = None
+        t_bypass_start = None
+        t_resume_normal = None
+        max_v_bypass = 0.0
+        prev_mode = None
 
-    rep_label = sanitize_slug(input("Label repetisi (mis. uji_1..uji_5): ").strip() or "uji_1")
-    ts_str = datetime.now().strftime("%Y%m%d_%H%M%S")
-    csv_path = os.path.join(sub_dir, f"eval_{mode.lower()}_manusia_{rep_label}_{ts_str}.csv")
-    rekap_path = os.path.join(sub_dir, "rekap_komparasi_baseline_vs_adaptif.csv")
-
-    input("\nSiap menjalankan misi navigasi? Tekan ENTER tepat saat robot mulai bergerak (Ctrl+C saat tiba)...")
-    print(f"🔴 MEREKAM [{mode} - {rep_label}] pada 20 Hz (Tekan Ctrl+C begitu robot sampai tujuan)...\n")
-
-    t_start = time.time()
-    path_length = 0.0
-    smoothness_rad = 0.0
-    min_clr = None
-    max_decel = 0.0
-    prev_x, prev_y, prev_yaw = None, None, None
-    prev_v, prev_t = None, None
-    state_counter = Counter()
-    n_samples = 0
-
-    with open(csv_path, "w", newline="", encoding="utf-8") as f:
-        writer = csv.writer(f)
-        writer.writerow([
-            "elapsed_s", "mode", "x_m", "y_m", "yaw_rad",
-            "odom_v", "odom_w", "cmd_vel_raw", "cmd_vel_safe",
-            "human_state", "human_nav_mode", "min_scan_m", "clearance_m"
-        ])
-        try:
-            while True:
-                snap = node.get_snapshot()
-                elapsed = time.time() - t_start
-                x, y, yaw = snap["odom_x"], snap["odom_y"], snap["odom_yaw"]
-                v, w = snap["odom_v"], snap["odom_w"]
-                clr = snap["clearance_m"]
-                min_s = snap["min_scan_m"]
-
-                if prev_x is not None:
-                    step_d = math.hypot(x - prev_x, y - prev_y)
-                    if step_d < 0.5:  # lindungi dari jump tak wajar
-                        path_length += step_d
-                    if step_d > 0.005:
-                        smoothness_rad += abs(normalize_angle(yaw - prev_yaw))
-                if prev_v is not None and prev_t is not None:
-                    dt = snap["t"] - prev_t
-                    if dt > 0.01:
-                        decel = (prev_v - v) / dt
-                        if 0.0 < decel < 5.0:
-                            max_decel = max(max_decel, decel)
-
-                prev_x, prev_y, prev_yaw = x, y, yaw
-                prev_v, prev_t = v, snap["t"]
-                if clr is not None:
-                    min_clr = clr if min_clr is None else min(min_clr, clr)
-                state_counter[snap["state"]] += 1
-                n_samples += 1
-
-                writer.writerow([
-                    round(elapsed, 3), mode, round(x, 4), round(y, 4), round(yaw, 4),
-                    round(v, 3), round(w, 3), round(snap["cmd_in"], 3), round(snap["cmd_safe"], 3),
-                    snap["state"], snap["nav_mode"],
-                    round(min_s, 3) if min_s is not None else "",
-                    round(clr, 3) if clr is not None else ""
-                ])
-
-                if n_samples % 10 == 0:
-                    print(
-                        f"[{elapsed:5.1f}s] L={path_length:5.2f}m | v={v:4.2f}m/s "
-                        f"| D_min={f'{min_clr:.2f}m' if min_clr is not None else '-'} | FSM={snap['state']}"
-                    )
-                time.sleep(0.05)
-        except KeyboardInterrupt:
-            pass
-
-    travel_time = time.time() - t_start
-    ok_str = input("\nApakah robot BERHASIL mencapai tujuan? (y/n, default y): ").strip().lower()
-    status_misi = "GAGAL" if ok_str == "n" else "SUKSES"
-    near_miss_raw = input("Jumlah tabrakan / near-miss selama uji (default 0): ").strip()
-    near_miss = int(near_miss_raw) if near_miss_raw.isdigit() else 0
-
-    write_header = not os.path.exists(rekap_path)
-    with open(rekap_path, "a", newline="", encoding="utf-8") as rf:
-        rw = csv.writer(rf)
-        if write_header:
-            rw.writerow([
-                "timestamp", "mode", "label", "status_misi", "near_miss",
-                "d_min_m", "travel_time_s", "path_length_m", "path_smoothness_rad",
-                "max_decel_m_s2", "csv_file"
+        with open(csv_path, "w", newline="", encoding="utf-8") as f:
+            writer = csv.writer(f)
+            writer.writerow([
+                "elapsed_s", "trial_no", "scenario", "human_state", "human_nav_mode",
+                "activity", "direction", "distance_m",
+                "cmd_vel_raw", "cmd_vel_safe", "odom_linear_v",
+                "clearance_m", "info_age_s", "voice_queue"
             ])
-        rw.writerow([
-            ts_str, mode, rep_label, status_misi, near_miss,
-            round(min_clr, 3) if min_clr is not None else "",
-            round(travel_time, 2), round(path_length, 3),
-            round(smoothness_rad, 3), round(max_decel, 3), os.path.basename(csv_path)
-        ])
+            try:
+                while (time.time() - t_start) < duration:
+                    snap = node.get_snapshot()
+                    elapsed = time.time() - t_start
+                    st = snap["state"]
+                    nav_mode = snap["nav_mode"]
+                    info = snap["info"]
+                    act = info.get("activity", "NONE")
+                    dr = info.get("direction", "UNKNOWN")
+                    dist = info.get("distance_m", "")
+                    c_in = snap["cmd_in"]
+                    c_safe = snap["cmd_safe"]
+                    odom_v = snap["odom_v"]
+                    clr = snap["clearance_m"]
+                    v_q = snap["voice"].get("queue_size", 0)
 
-    print("\n" + "=" * 70)
-    print(f" 📊 HASIL UJI 7 [{mode} — {rep_label}]")
-    print(f"    Status Misi               : {status_misi} (Tabrakan/Near-Miss: {near_miss})")
-    print(f"    Travel Time (T)           : {travel_time:.2f} s")
-    print(f"    Path Length (L)           : {path_length:.3f} m")
-    print(f"    Minimum Clearance (D_min) : {f'{min_clr:.3f} m' if min_clr is not None else '-'}")
-    print(f"    Path Smoothness           : {smoothness_rad:.3f} rad")
-    print(f"    Distribusi State FSM      : {dict(state_counter)}")
-    print(f"    CSV Detail                : {csv_path}")
-    print(f"    Ditambahkan ke Rekap      : {rekap_path}")
-    print("=" * 70)
+                    max_cmd_in = max(max_cmd_in, abs(c_in))
+                    if clr is not None:
+                        min_clr = clr if min_clr is None else min(min_clr, clr)
+
+                    writer.writerow([
+                        round(elapsed, 3), trial_no, code, st, nav_mode, act, dr, dist,
+                        round(c_in, 3), round(c_safe, 3), round(odom_v, 3),
+                        round(clr, 3) if clr is not None else "",
+                        round(snap["info_age"], 2), v_q
+                    ])
+
+                    if st == "SAFE_STOP":
+                        reached_safe_stop = True
+                        if safe_stop_t is None:
+                            safe_stop_t = snap["t"]
+                            c_safe_at_stop = abs(c_safe)
+                    if safe_stop_t is not None:
+                        if first_drop_ms is None and abs(c_safe) < max(0.01, c_safe_at_stop - 0.01):
+                            first_drop_ms = (snap["t"] - safe_stop_t) * 1000.0
+                        if brake_cmd_ms is None and abs(c_safe) < 0.01:
+                            brake_cmd_ms = (snap["t"] - safe_stop_t) * 1000.0
+                        if brake_phys_ms is None and abs(odom_v) < 0.01:
+                            brake_phys_ms = (snap["t"] - safe_stop_t) * 1000.0
+                            stop_clearance_m = clr
+
+                    if (nav_mode == "WAIT_HUMAN" or st == "SAFE_STOP") and t_wait_human is None:
+                        t_wait_human = elapsed
+                    if t_wait_human is not None:
+                        if t_bypass_start is None and nav_mode == "BYPASS_HUMAN":
+                            t_bypass_start = elapsed
+                        if nav_mode == "BYPASS_HUMAN":
+                            max_v_bypass = max(max_v_bypass, abs(c_safe))
+                        if t_resume_normal is None and nav_mode == "NORMAL" and st == "NORMAL" and (elapsed - t_wait_human) > 1.0:
+                            t_resume_normal = elapsed
+
+                    if nav_mode != prev_mode:
+                        print(f"  >>> [T{trial_no} | {elapsed:5.2f}s] MODE: {prev_mode} -> {nav_mode} (state={st}, act={act})")
+                        prev_mode = nav_mode
+                    elif code == "6a" or int(elapsed * 10) % 5 == 0:
+                        print(
+                            f"[T{trial_no} | {elapsed:5.2f}s] {st:13s} | {nav_mode:12s} | cmd_in:{c_in:4.2f} "
+                            f"| safe:{c_safe:4.2f} | odom:{odom_v:4.2f} | clr:{f'{clr:.2f}m' if clr is not None else '-'}"
+                        )
+                    time.sleep(sample_dt)
+            except KeyboardInterrupt:
+                pass
+
+        # Validasi protokol otomatis
+        reasons = []
+        if code == "6a":
+            if max_cmd_in < 0.05:
+                reasons.append("Robot tidak pernah menerima perintah maju (max |cmd_vel_raw| < 0.05 m/s).")
+            if not reached_safe_stop:
+                reasons.append("State SAFE_STOP tidak pernah terpicu sepanjang rekaman.")
+        elif code == "6b":
+            if t_wait_human is None:
+                reasons.append("Fase WAIT_HUMAN / SAFE_STOP tidak terpicu.")
+            if t_resume_normal is None:
+                reasons.append("Robot belum kembali ke mode NORMAL setelah manusia menyingkir.")
+        elif code == "6c":
+            if t_wait_human is None:
+                reasons.append("Fase WAIT_HUMAN tidak terpicu.")
+            if t_bypass_start is None:
+                reasons.append("Fase BYPASS_HUMAN tidak tercapai (pastikan manusia bertahan >= 15 detik).")
+
+        if reasons and confirm_invalid_retry(csv_path, reasons):
+            continue
+
+        print("\n" + "-" * 72)
+        print(f" 📊 TRIAL #{trial_no} [{code.upper()}] — {os.path.basename(csv_path)}")
+        if code == "6a":
+            print(f"    Ls2c (first drop) : {f'{first_drop_ms:.1f} ms' if first_drop_ms is not None else '-'} | "
+                  f"cmd=0 : {f'{brake_cmd_ms:.1f} ms' if brake_cmd_ms is not None else '-'} | "
+                  f"odom=0 : {f'{brake_phys_ms:.1f} ms' if brake_phys_ms is not None else '-'}")
+            print(f"    Clearance saat stop : {f'{stop_clearance_m:.2f} m' if stop_clearance_m is not None else '-'} | "
+                  f"Min Clearance : {f'{min_clr:.2f} m' if min_clr is not None else '-'}")
+            batch_stats.append((trial_no, first_drop_ms or 0.0, brake_phys_ms or 0.0, stop_clearance_m or 0.0))
+        else:
+            dt_bypass = (t_bypass_start - t_wait_human) if (t_bypass_start is not None and t_wait_human is not None) else None
+            print(f"    WAIT start={f'{t_wait_human:.2f}s' if t_wait_human is not None else '-'} | "
+                  f"WAIT->BYPASS={f'{dt_bypass:.2f}s' if dt_bypass is not None else '-'} | "
+                  f"v_max_bypass={max_v_bypass:.2f} m/s | Min Clr={f'{min_clr:.2f}m' if min_clr is not None else '-'}")
+            batch_stats.append((trial_no, dt_bypass or 0.0, max_v_bypass, min_clr or 0.0))
+        print("-" * 72)
+
+        done_in_session += 1
+        if not wait_next_trial(done_in_session, n_runs):
+            break
+
+    if batch_stats:
+        print("\n" + "=" * 72)
+        print(f" 📋 REKAP SESI UJI 6 [{code.upper()}] ({len(batch_stats)} Trial) Selesai!")
+        print("=" * 72)
 
 
 # =============================================================================
-# UJI 8: PERFORMA KOMPUTASI EDGE AI & ROBUSTNESS PENCAHAYAAN
+# MENU 7: CEK PROGRES PENGUMPULAN DATA (TARGET 5 TRIAL PER SKENARIO)
 # =============================================================================
-def run_test_8_edge_and_lighting(node, out_dir: str):
-    sub_dir = os.path.join(out_dir, "uji8_edge_ai")
-    os.makedirs(sub_dir, exist_ok=True)
+def show_progress_dashboard(out_dir: str):
+    checklist = [
+        ("Uji 1: Edge AI — Terang", "uji1_edge_ai", "uji1_edge_terang"),
+        ("Uji 2: Jarak 1.50 m", "uji2_jarak", "uji2_jarak_1.50m"),
+        ("Uji 2: Jarak 2.00 m", "uji2_jarak", "uji2_jarak_2.00m"),
+        ("Uji 2: Jarak 2.50 m", "uji2_jarak", "uji2_jarak_2.50m"),
+        ("Uji 2: Jarak 3.00 m", "uji2_jarak", "uji2_jarak_3.00m"),
+        ("Uji 2: Jarak 3.50 m", "uji2_jarak", "uji2_jarak_3.50m"),
+        ("Uji 3: Koridor Dalam NEAR", "uji3_koridor", "uji3_koridor_dalam_near"),
+        ("Uji 3: Koridor Dalam MEDIUM", "uji3_koridor", "uji3_koridor_dalam_medium"),
+        ("Uji 3: Koridor Luar Kiri", "uji3_koridor", "uji3_koridor_luar_kiri"),
+        ("Uji 3: Koridor Luar Kanan", "uji3_koridor", "uji3_koridor_luar_kanan"),
+        ("Uji 4: Statis STANDING", "uji4_aktivitas", "uji4_act_static_standing"),
+        ("Uji 4: Statis WALK OPPOSITE", "uji4_aktivitas", "uji4_act_static_walking_opp"),
+        ("Uji 4: Statis WALK SAME", "uji4_aktivitas", "uji4_act_static_walking_same"),
+        ("Uji 4: Statis SITTING", "uji4_aktivitas", "uji4_act_static_sitting"),
+        ("Uji 4: Ego-Motion STANDING", "uji4_aktivitas", "uji4_act_ego_standing"),
+        ("Uji 4: Ego-Motion SITTING", "uji4_aktivitas", "uji4_act_ego_sitting"),
+        ("Uji 4: Multi-Person (2 Orang)", "uji4_aktivitas", "uji4_act_multi_person"),
+        ("Uji 5: FSM Batas MEDIUM", "uji5_fsm", "uji5_fsm_batas_medium"),
+        ("Uji 5: FSM Batas NEAR", "uji5_fsm", "uji5_fsm_batas_near"),
+        ("Uji 6a: Pengereman SAFE_STOP", "uji6_respons_interaksi", "uji6_6a_pengereman"),
+        ("Uji 6b: Interaksi Singkat (<15s)", "uji6_respons_interaksi", "uji6_6b_wait_singkat"),
+        ("Uji 6c: Interaksi Bypass (>=15s)", "uji6_respons_interaksi", "uji6_6c_wait_bypass"),
+    ]
 
-    print("\n" + "=" * 70)
-    print(" ⚡ UJI 8: PERFORMA KOMPUTASI EDGE AI & ROBUSTNESS PENCAHAYAAN")
-    print("=" * 70)
-    cond = sanitize_slug(input("Kondisi pencahayaan (mis. terang / redup / backlight): ").strip() or "terang")
-    lux_str = input("Intensitas cahaya dalam Lux (opsional, tekan ENTER untuk skip): ").strip()
-    gt_act = input("Aktivitas subjek di depan kamera [STANDING/SITTING/WALKING] (default STANDING): ").strip().upper() or "STANDING"
-    duration = input_float("Durasi perekaman (detik)", 10.0)
-
-    ts_str = datetime.now().strftime("%Y%m%d_%H%M%S")
-    csv_path = os.path.join(sub_dir, f"uji_edge_pencahayaan_{cond}_{ts_str}.csv")
-
-    countdown(3, f"Kondisi pencahayaan '{cond}' — subjek memperagakan {gt_act}")
-    print(f"🔴 MEREKAM SELAMA {duration:.1f} DETIK (10 Hz)...\n")
-
-    infers, fps_list, confs = [], [], []
-    detected_cnt, act_ok_cnt, total_cnt = 0, 0, 0
-    t_start = time.time()
-
-    with open(csv_path, "w", newline="", encoding="utf-8") as f:
-        writer = csv.writer(f)
-        writer.writerow([
-            "timestamp", "elapsed_s", "lighting_cond", "lux", "gt_activity",
-            "human_detected", "confidence", "pred_activity", "distance_m",
-            "infer_ms", "fps"
-        ])
-        while (time.time() - t_start) < duration:
-            snap = node.get_snapshot()
-            info = snap["info"]
-            elapsed = time.time() - t_start
-            if snap["info_age"] < 1.0 and info:
-                total_cnt += 1
-                det = int(info.get("persons", 0)) > 0
-                conf = info.get("confidence")
-                act = info.get("activity", "NONE")
-                dist = info.get("distance_m", "")
-                inf_ms = float(info.get("infer_ms", 0.0) or 0.0)
-                fps_v = float(info.get("fps", 0.0) or 0.0)
-
-                if det:
-                    detected_cnt += 1
-                if conf is not None:
-                    confs.append(float(conf))
-                if act == gt_act:
-                    act_ok_cnt += 1
-                infers.append(inf_ms)
-                fps_list.append(fps_v)
-
-                writer.writerow([
-                    round(snap["t"], 3), round(elapsed, 3), cond, lux_str, gt_act,
-                    det, conf if conf is not None else "", act, dist, inf_ms, fps_v
-                ])
-                print(
-                    f"[{elapsed:4.1f}s] Det={str(det):5s} | Conf={str(conf):>5s} | Act={act:8s} "
-                    f"| Infer={inf_ms:4.0f}ms | FPS={fps_v:4.1f}"
-                )
-            time.sleep(0.1)
-
-    if total_cnt == 0:
-        print("❌ Tidak ada data dari /human_info!")
-        return
-
-    inf_avg, inf_sd = mean_sd(infers)
-    fps_avg, fps_sd = mean_sd(fps_list)
-    conf_avg, _ = mean_sd(confs)
-    det_rate = (detected_cnt / total_cnt) * 100.0
-    act_acc = (act_ok_cnt / total_cnt) * 100.0
-
-    print("\n" + "=" * 70)
-    print(f" 📊 HASIL UJI 8 EDGE AI & PENCAHAYAAN ({cond})")
-    print(f"    Total Sampel                : {total_cnt}")
-    print(f"    Detection Rate              : {det_rate:.1f}% ({detected_cnt}/{total_cnt})")
-    print(f"    Confidence Rata-rata        : {conf_avg:.3f}")
-    print(f"    Akurasi Aktivitas ({gt_act:8s}): {act_acc:.1f}%")
-    print(f"    Inferensi Mean ± SD (Min-Mx): {inf_avg:.2f} ± {inf_sd:.2f} ms ({min(infers):.0f}–{max(infers):.0f} ms)")
-    print(f"    FPS Mean ± SD (Min-Mx)      : {fps_avg:.2f} ± {fps_sd:.2f} FPS ({min(fps_list):.1f}–{max(fps_list):.1f} FPS)")
-    print(f"    CSV Tersimpan               : {csv_path}")
-    print("=" * 70)
+    print("\n" + "=" * 72)
+    print(f" 📈 PROGRES PENGUMPULAN DATA (TARGET {DEFAULT_TRIALS} TRIAL / SKENARIO)")
+    print(f" 📁 Folder: {out_dir}")
+    print("=" * 72)
+    completed = 0
+    total_files = 0
+    for label, folder, prefix in checklist:
+        n = count_existing_trials(os.path.join(out_dir, folder), prefix)
+        total_files += n
+        status = "✅ LENGKAP" if n >= DEFAULT_TRIALS else f"⏳ kurang {DEFAULT_TRIALS - n}"
+        if n >= DEFAULT_TRIALS:
+            completed += 1
+        print(f"  {label:34s} : {n:2d}/{DEFAULT_TRIALS}  {status}")
+    print("-" * 72)
+    print(f"  Skenario Lengkap: {completed}/{len(checklist)} | Total CSV Tersimpan: {total_files}")
+    print("=" * 72)
 
 
 # =============================================================================
-# MENU 9: DIAGNOSTIK STATUS TOPIK ROS 2 PRA-UJI
+# MENU 8: DIAGNOSTIK STATUS TOPIK ROS 2 PRA-UJI
 # =============================================================================
 def run_diagnostics(node):
     snap = node.get_snapshot()
@@ -1169,76 +1191,79 @@ def run_diagnostics(node):
     def fmt(age):
         return f"🟢 AKTIF ({age:.2f}s lalu)" if age < 3.0 else "🔴 TIDAK ADA DATA"
 
-    print("\n" + "=" * 70)
+    print("\n" + "=" * 72)
     print(" 🩺 DIAGNOSTIK STATUS TOPIK ROS 2 PRA-UJI")
-    print("=" * 70)
+    print("=" * 72)
     print(f"  /human_info        : {fmt(ages['info'])} | act={snap['info'].get('activity', '-')}, d={snap['info'].get('distance_m', '-')}, FPS={snap['info'].get('fps', '-')}")
     print(f"  /human_state       : {fmt(ages['state'])} | val={snap['state']}")
     print(f"  /human_status      : {fmt(ages['status'])} | val={snap['status']}")
     print(f"  /human_nav_mode    : {fmt(ages['nav_mode'])} | val={snap['nav_mode']}")
     print(f"  /cmd_vel           : {fmt(ages['cmd_in'])} | v={snap['cmd_in']:.2f}, w={snap['cmd_w_in']:.2f}")
     print(f"  /cmd_vel_safe      : {fmt(ages['cmd_safe'])} | v={snap['cmd_safe']:.2f}, w={snap['cmd_w_safe']:.2f}")
-    print(f"  /odom              : {fmt(ages['odom'])} | v={snap['odom_v']:.2f} m/s, pos=({snap['odom_x']:.2f}, {snap['odom_y']:.2f})")
+    print(f"  /odom              : {fmt(ages['odom'])} | v={snap['odom_v']:.2f} m/s")
     clr_str = f"{snap['clearance_m']:.2f} m" if snap['clearance_m'] is not None else "-"
     print(f"  /scan_filtered     : {fmt(ages['scan'])} | D_min_clearance={clr_str}")
     print(f"  /robot_voice/status: {fmt(ages['voice'])} | connected={snap['voice'].get('connected', '-')}")
-    print("=" * 70)
+    print("=" * 72)
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Suite Pengujian Skripsi Human-Aware Behavior AMR (Uji 1-8)")
-    parser.add_argument("--out-dir", default=None, help="Direktori output CSV (default: <ws>/hasil_pengujian_behavior)")
+    parser = argparse.ArgumentParser(description="Suite Pengujian Human-Aware Behavior AMR V2 (5 Trial / Skenario)")
+    parser.add_argument("--out-dir", default=None, help=f"Direktori output CSV (default: <ws>/{OUTPUT_FOLDER_NAME})")
+    parser.add_argument("--progress", action="store_true", help="Tampilkan progres pengumpulan data tanpa ROS 2 lalu keluar")
     args, _ = parser.parse_known_args()
 
+    out_dir = resolve_output_dir(args.out_dir)
+    os.makedirs(out_dir, exist_ok=True)
+
+    if args.progress:
+        show_progress_dashboard(out_dir)
+        return
+
     if not HAS_ROS2:
-        print("❌ ROS 2 (rclpy) tidak tersedia di environment ini. Jalankan di lingkungan ROS 2 aktif.")
+        print("❌ ROS 2 (rclpy) tidak tersedia di environment ini. Jalankan di Jetson/ROS 2 aktif.")
+        print("   Tip: gunakan '--progress' untuk mengecek progres folder hasil uji dari terminal biasa.")
         sys.exit(1)
 
     rclpy.init()
     node = BehaviorTestNode()
-
     spin_thread = threading.Thread(target=rclpy.spin, args=(node,), daemon=True)
     spin_thread.start()
 
-    out_dir = resolve_output_dir(args.out_dir)
-    os.makedirs(out_dir, exist_ok=True)
-    print(f"\n📁 Direktori penyimpanan hasil uji: {out_dir}")
+    print(f"\n📁 Direktori hasil uji TERBARU (terpisah dari uji lama): {out_dir}")
 
     try:
         while rclpy.ok():
-            print("\n" + "=" * 70)
-            print(" 🧪 SUITE PENGUJIAN SKRIPSI HUMAN-AWARE BEHAVIOR AMR (UJI 1 – 8)")
-            print("=" * 70)
-            print("  [1] Uji 1 : Akurasi Estimasi Jarak Monokuler & Variasi Tinggi Badan")
-            print("  [2] Uji 2 : Selektivitas Filter Koridor Tengah (In vs Outside)")
-            print("  [3] Uji 3 : Akurasi Klasifikasi Aktivitas, Arah, Ego-Motion & Multi-Person")
-            print("  [4] Uji 4 : Stabilitas FSM (Hysteresis & Debounce / Anti-Chattering)")
-            print("  [5] Uji 5 : Respons Dinamis Kecepatan & Pengereman Adaptif (20 Hz)")
-            print("  [6] Uji 6 : Integrasi Interaksi Sosial 4-Fase, Kontekstual & Fail-Safe")
-            print("  [7] Uji 7 : Komparasi End-to-End (Nav2 Baseline vs Human-Aware Adaptif)")
-            print("  [8] Uji 8 : Performa Komputasi Edge AI (FPS/Inferensi) & Pencahayaan")
-            print("  [9] Diagnostik Live Status Topik ROS 2 Pra-Uji")
+            print("\n" + "=" * 72)
+            print(" 🧪 SUITE PENGUJIAN HUMAN-AWARE BEHAVIOR AMR V2 (TARGET 5 TRIAL/UJI)")
+            print("=" * 72)
+            print("  [1] Uji 1 : Deteksi Manusia & Performa Edge AI (YOLO11n-Pose)")
+            print("  [2] Uji 2 : Akurasi Estimasi Jarak Monokular & Zona Kedekatan")
+            print("  [3] Uji 3 : Selektivitas Filter Koridor Tengah (In vs Outside)")
+            print("  [4] Uji 4 : Klasifikasi Aktivitas, Arah, Ego-Motion & Multi-Person")
+            print("  [5] Uji 5 : Stabilitas FSM (Hysteresis & Debounce / Anti-Chattering)")
+            print("  [6] Uji 6 : Respons Pembatasan Kecepatan (/cmd_vel_safe) & Siklus FSM")
+            print("  [7] Cek Progres Pengumpulan Data (Target 5/5 Trial per Skenario)")
+            print("  [8] Diagnostik Live Status Topik ROS 2 Pra-Uji")
             print("  [0] Keluar")
-            print("=" * 70)
+            print("=" * 72)
 
-            menu = input("Pilih mode pengujian (0-9): ").strip()
+            menu = input("Pilih mode pengujian (0-8): ").strip()
             if menu == "1":
-                run_test_1_distance_accuracy(node, out_dir)
+                run_test_1_edge_ai(node, out_dir)
             elif menu == "2":
-                run_test_2_corridor_selectivity(node, out_dir)
+                run_test_2_distance_accuracy(node, out_dir)
             elif menu == "3":
-                run_test_3_activity_accuracy(node, out_dir)
+                run_test_3_corridor_selectivity(node, out_dir)
             elif menu == "4":
-                run_test_4_fsm_stability(node, out_dir)
+                run_test_4_activity_accuracy(node, out_dir)
             elif menu == "5":
-                run_test_5_dynamic_speed(node, out_dir)
+                run_test_5_fsm_stability(node, out_dir)
             elif menu == "6":
-                run_test_6_social_interaction(node, out_dir)
+                run_test_6_response_and_fsm_cycle(node, out_dir)
             elif menu == "7":
-                run_test_7_baseline_vs_adaptive(node, out_dir)
+                show_progress_dashboard(out_dir)
             elif menu == "8":
-                run_test_8_edge_and_lighting(node, out_dir)
-            elif menu == "9":
                 run_diagnostics(node)
             elif menu == "0":
                 break
