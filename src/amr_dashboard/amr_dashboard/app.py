@@ -799,14 +799,22 @@ class DashboardNode(Node):
     
     def check_stale_status(self):
         """Cek apakah status delivery beku (waypoint_manager mungkin mati)."""
+        trigger_restart = False
         with self.lock:
             if self.delivery_status.get('status') in ('running', 'paused'):
                 elapsed = time.time() - self.last_status_time
                 if self.last_status_time > 0 and elapsed > 5.0:
                     self.get_logger().warn(
                         f'Status delivery beku {elapsed:.0f}s — '
-                        f'waypoint_manager mungkin mati. Reset ke idle.')
+                        f'waypoint_manager mungkin mati. Reset ke idle & auto-restart.')
                     self.delivery_status = {'status': 'idle', 'current_phase': 'idle'}
+                    trigger_restart = True
+        if trigger_restart:
+            threading.Thread(
+                target=ensure_waypoint_manager_running,
+                kwargs={'wait_ready': False, 'reason': 'stale_status'},
+                daemon=True
+            ).start()
     
     def on_human_status(self, msg):
         """Callback status human awareness (/human_status)."""
@@ -898,10 +906,22 @@ class DashboardNode(Node):
             self.get_logger().warn(f'Camera error: {e}')
     
     def send_delivery_tasks(self, tasks):
-        """Kirim daftar task ke waypoint_manager."""
+        """Kirim daftar task ke waypoint_manager (auto-restart jika mati)."""
+        ready = ensure_waypoint_manager_running(
+            wait_ready=True, timeout=6.0, reason='delivery_start'
+        )
+        if not ready:
+            self.get_logger().error(
+                'waypoint_manager belum terhubung ke /amr/delivery_tasks setelah auto-restart.'
+            )
+            _append_navigation_log(
+                '[ERROR] waypoint_manager tidak merespons setelah restart otomatis.'
+            )
+            return False
         msg = String()
         msg.data = json.dumps({'tasks': tasks})
         self.task_pub.publish(msg)
+        return True
     
     def send_control(self, command):
         """Kirim perintah kontrol ke waypoint_manager."""
@@ -1422,6 +1442,144 @@ CAMERA_PROC = None
 CAMERA_LOCK = threading.Lock()
 HUMAN_NODE_PROC = None
 HUMAN_NODE_LOCK = threading.Lock()
+WAYPOINT_MANAGER_PROC = None
+WAYPOINT_MANAGER_LOCK = threading.Lock()
+WAYPOINT_MANAGER_LAST_START = 0.0
+DASHBOARD_START_TIME = time.time()
+
+
+def _read_waypoint_manager_stdout(proc):
+    """Salurkan output/error waypoint_manager hasil auto-restart ke log navigasi."""
+    try:
+        for line in iter(proc.stdout.readline, ''):
+            if not line:
+                break
+            clean = line.strip()
+            if clean:
+                print(f'[WAYPOINT_MANAGER] {clean}')
+                if any(k in clean for k in ('ERROR', 'WARN', 'Traceback', 'Exception', 'Error')):
+                    _append_navigation_log(f'[WM] {clean}')
+    except Exception:
+        pass
+
+
+def is_waypoint_manager_active():
+    """Cek apakah node waypoint_manager sedang aktif (subscriber ROS2, child proc, atau OS pgrep)."""
+    if ros_node is not None:
+        try:
+            if ros_node.task_pub.get_subscription_count() > 0:
+                return True
+        except Exception:
+            pass
+    with WAYPOINT_MANAGER_LOCK:
+        if WAYPOINT_MANAGER_PROC is not None and WAYPOINT_MANAGER_PROC.poll() is None:
+            return True
+    try:
+        res = subprocess.run(
+            ['pgrep', '-f', '(lib/amr_dashboard/waypoint_manager|waypoint_manager\\.py|ros2 run amr_dashboard waypoint_manager)'],
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL
+        )
+        return res.returncode == 0 and bool(res.stdout.strip())
+    except Exception:
+        return False
+
+
+def ensure_waypoint_manager_running(wait_ready=False, timeout=6.0, reason='watchdog'):
+    """Pastikan waypoint_manager aktif (pengganti respawn=True untuk ROS 2 Foxy)."""
+    global WAYPOINT_MANAGER_PROC, WAYPOINT_MANAGER_LAST_START
+
+    # Fast-path: sudah ada subscriber aktif di /amr/delivery_tasks
+    if ros_node is not None:
+        try:
+            if ros_node.task_pub.get_subscription_count() > 0:
+                return True
+        except Exception:
+            pass
+
+    proc_ref = None
+    with WAYPOINT_MANAGER_LOCK:
+        alive = (WAYPOINT_MANAGER_PROC is not None and WAYPOINT_MANAGER_PROC.poll() is None)
+        if not alive:
+            try:
+                res = subprocess.run(
+                    ['pgrep', '-f', '(lib/amr_dashboard/waypoint_manager|waypoint_manager\\.py|ros2 run amr_dashboard waypoint_manager)'],
+                    stdout=subprocess.PIPE, stderr=subprocess.DEVNULL
+                )
+                alive = (res.returncode == 0 and bool(res.stdout.strip()))
+            except Exception:
+                alive = False
+
+        if not alive:
+            now = time.time()
+            cooldown = 3.0 if wait_ready else 10.0
+            if (now - WAYPOINT_MANAGER_LAST_START) >= cooldown:
+                setup_parts = get_ros_launch_prefix()
+                setup_parts.append('exec ros2 run amr_dashboard waypoint_manager')
+                full_cmd = ' && '.join(setup_parts)
+                try:
+                    WAYPOINT_MANAGER_PROC = subprocess.Popen(
+                        ['/bin/bash', '-c', full_cmd],
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.STDOUT,
+                        text=True,
+                        bufsize=1,
+                        preexec_fn=os.setsid
+                    )
+                    WAYPOINT_MANAGER_LAST_START = now
+                    proc_ref = WAYPOINT_MANAGER_PROC
+                    threading.Thread(
+                        target=_read_waypoint_manager_stdout,
+                        args=(WAYPOINT_MANAGER_PROC,),
+                        daemon=True
+                    ).start()
+                    msg = f'[WATCHDOG] waypoint_manager tidak aktif ({reason}) — menjalankan ulang otomatis...'
+                    _append_navigation_log(msg)
+                    print(msg)
+                    if ros_node is not None:
+                        ros_node.get_logger().warn(msg)
+                except Exception as e:
+                    err = f'[WATCHDOG] Gagal auto-restart waypoint_manager: {e}'
+                    _append_navigation_log(err)
+                    print(err)
+                    return False
+        else:
+            proc_ref = WAYPOINT_MANAGER_PROC
+
+    if wait_ready and ros_node is not None:
+        deadline = time.time() + max(0.5, float(timeout))
+        while time.time() < deadline:
+            try:
+                if ros_node.task_pub.get_subscription_count() > 0:
+                    return True
+            except Exception:
+                pass
+            if proc_ref is not None and proc_ref.poll() is not None:
+                break
+            time.sleep(0.15)
+        try:
+            return ros_node.task_pub.get_subscription_count() > 0
+        except Exception:
+            return False
+
+    return is_waypoint_manager_active()
+
+
+def stop_waypoint_manager_process():
+    """Hentikan child process waypoint_manager yang di-spawn oleh watchdog dashboard."""
+    global WAYPOINT_MANAGER_PROC
+    with WAYPOINT_MANAGER_LOCK:
+        proc = WAYPOINT_MANAGER_PROC
+        WAYPOINT_MANAGER_PROC = None
+    if proc is not None and proc.poll() is None:
+        try:
+            os.killpg(os.getpgid(proc.pid), signal.SIGINT)
+            proc.wait(timeout=3.0)
+        except Exception:
+            try:
+                os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+            except Exception:
+                pass
+
 
 # =====================================================================
 # ASYNC RUNTIME PROCESS STATE CACHE (ZERO-LATENCY FOR TELEOP)
@@ -1436,6 +1594,7 @@ RUNTIME_CACHE = {
     'camera_ready': False,
     'human_node_active': False,
     'human_node_ready': False,
+    'waypoint_manager_active': False,
     'last_updated': 0
 }
 
@@ -1549,6 +1708,13 @@ def _update_process_states_loop():
                     if (time.time() - last_h) < 4.0:
                         human_rdy = True
 
+            # 6. Watchdog Waypoint Manager (pengganti respawn=True untuk ROS 2 Foxy)
+            wm_act = is_waypoint_manager_active()
+            if not wm_act and ros_node is not None and (time.time() - DASHBOARD_START_TIME) > 10.0:
+                wm_act = ensure_waypoint_manager_running(
+                    wait_ready=False, reason='background_watchdog'
+                )
+
             RUNTIME_CACHE['slam_active'] = slam_act
             RUNTIME_CACHE['arduino_active'] = ard_act
             RUNTIME_CACHE['arduino_ready'] = ard_rdy
@@ -1558,6 +1724,7 @@ def _update_process_states_loop():
             RUNTIME_CACHE['camera_ready'] = cam_rdy
             RUNTIME_CACHE['human_node_active'] = human_act
             RUNTIME_CACHE['human_node_ready'] = human_rdy
+            RUNTIME_CACHE['waypoint_manager_active'] = wm_act
             RUNTIME_CACHE['last_updated'] = time.time()
         except Exception:
             pass
@@ -2677,7 +2844,12 @@ def api_delivery_start():
     if not tasks:
         return jsonify({'error': 'Daftar task kosong'}), 400
     
-    ros_node.send_delivery_tasks(tasks)
+    sent = ros_node.send_delivery_tasks(tasks)
+    if not sent:
+        return jsonify({
+            'error': 'Node waypoint_manager tidak merespons setelah auto-restart. Cek log navigasi.',
+            'success': False
+        }), 503
     _append_navigation_log(f'[DISPATCH] Memulai eksekusi misi ({len(tasks)} task dikirim ke waypoint_manager).')
     for idx, t in enumerate(tasks):
         pk = t.get('pickup')
@@ -4138,7 +4310,8 @@ def api_system_reboot():
 # MAIN — Jalankan Flask + ROS2
 # =====================================================================
 def main(args=None):
-    global ros_node
+    global ros_node, DASHBOARD_START_TIME
+    DASHBOARD_START_TIME = time.time()
     
     print('='*60)
     print('  AMR DELIVERY DASHBOARD SERVER')
@@ -4184,8 +4357,10 @@ def main(args=None):
     except KeyboardInterrupt:
         pass
     finally:
+        stop_waypoint_manager_process()
         ros_node.destroy_node()
-        rclpy.shutdown()
+        if rclpy.ok():
+            rclpy.shutdown()
 
 
 if __name__ == '__main__':
