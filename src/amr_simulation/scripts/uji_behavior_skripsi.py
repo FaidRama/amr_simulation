@@ -14,6 +14,13 @@
    [7] Cek Progres Pengumpulan Data (Target 5/5 Trial per Skenario)
    [8] Diagnostik Live Status Topik ROS 2 Pra-Uji
 
+ Fitur Anti-File-Sampah:
+   - Data direkam ke memori dulu (BELUM menulis file CSV ke disk).
+   - Setiap selesai 1 trial, sistem menampilkan ringkasan dan SELALU bertanya:
+     [y] Simpan CSV / [n] Buang & ULANG trial ini / [q] Buang & kembali ke menu.
+   - Tekan Ctrl+C kapan saja saat merekam jika trial dirasa gagal -> langsung
+     berhenti dan ditanya simpan atau buang (tidak keluar dari program).
+
  Direktori output default TERPISAH dari uji lama:
    <workspace_root>/hasil_pengujian_human_aware_v2/
 =============================================================================
@@ -167,29 +174,53 @@ def next_trial_number(sub_dir: str, prefix: str) -> int:
     return max_n + 1
 
 
-def confirm_invalid_retry(csv_path: str, reasons) -> bool:
-    """Peringatkan jika trial tidak memenuhi kriteria protokol; tawarkan hapus & ulang."""
-    print("\n" + "!" * 70)
-    print(" ⚠️ PERINGATAN KUALITAS DATA TRIAL (POTENSI TIDAK VALID):")
-    for r in reasons:
-        print(f"    - {r}")
-    print("!" * 70)
-    ans = input("Hapus CSV gagal ini & ULANGI trial sekarang? (y/n, default y): ").strip().lower()
-    if ans != "n":
-        try:
-            if os.path.exists(csv_path):
-                os.remove(csv_path)
-                print(f"   🗑️ File dihapus: {os.path.basename(csv_path)} — mengulang trial...")
-        except OSError:
-            pass
-        return True
-    return False
+def prompt_save_or_retry(csv_path: str, header, rows, reasons=None) -> str:
+    """
+    Selalu tanyakan dulu sebelum menyimpan file CSV ke disk.
+    Return: 'save', 'retry', atau 'quit'.
+    """
+    has_warn = bool(reasons)
+    if has_warn:
+        print("\n" + "!" * 72)
+        print(" ⚠️ PERINGATAN KUALITAS DATA TRIAL (POTENSI TIDAK VALID):")
+        for r in reasons:
+            print(f"    - {r}")
+        print("!" * 72)
+
+    default_choice = "n" if has_warn else "y"
+    while True:
+        ans = input(
+            f"\n💾 Simpan trial ini ke '{os.path.basename(csv_path)}'?\n"
+            f"   [y] Simpan CSV  |  [n] Buang & ULANG trial ini  |  [q] Buang & keluar ke menu "
+            f"(default {default_choice}): "
+        ).strip().lower()
+        if not ans:
+            ans = default_choice
+        if ans == "y":
+            if not rows:
+                print("   ❌ Tidak ada baris data untuk disimpan. Pilih 'n' untuk ulang atau 'q' untuk keluar.")
+                continue
+            with open(csv_path, "w", newline="", encoding="utf-8") as f:
+                writer = csv.writer(f)
+                writer.writerow(header)
+                writer.writerows(rows)
+            print(f"   ✅ TERSIMPAN ({len(rows)} baris): {csv_path}")
+            return "save"
+        if ans == "n":
+            print("   🗑️ Data trial dibuang (TIDAK disimpan). Mengulang nomor trial yang sama...")
+            return "retry"
+        if ans == "q":
+            print("   🗑️ Data trial dibuang (TIDAK disimpan). Kembali ke menu utama.")
+            return "quit"
+        print("   ⚠️ Ketik 'y', 'n', atau 'q'.")
 
 
 def wait_next_trial(cur_idx: int, total_runs: int) -> bool:
     if cur_idx >= total_runs:
         return False
-    ans = input(f"\n➡️ Tekan ENTER untuk lanjut ke pengulangan {cur_idx + 1}/{total_runs} (atau ketik 'q' untuk berhenti): ").strip().lower()
+    ans = input(
+        f"\n➡️ Tekan ENTER untuk lanjut ke pengulangan {cur_idx + 1}/{total_runs} (atau ketik 'q' untuk berhenti): "
+    ).strip().lower()
     return ans != "q"
 
 
@@ -361,31 +392,32 @@ def run_test_1_edge_ai(node, out_dir: str):
     lux_str = input("Intensitas cahaya Lux (opsional, ENTER untuk skip): ").strip()
     gt_act = input("Aktivitas subjek [STANDING/SITTING/WALKING] (default STANDING): ").strip().upper() or "STANDING"
     duration = input_float("Durasi per trial (detik)", 10.0)
-    existing_cnt = count_existing_trials(sub_dir, f"uji1_edge_{cond}")
+    prefix = f"uji1_edge_{cond}"
+    existing_cnt = count_existing_trials(sub_dir, prefix)
     rem = max(1, DEFAULT_TRIALS - existing_cnt)
     n_runs = input_int(f"Jumlah trial yang akan direkam sekarang (sudah ada {existing_cnt}/{DEFAULT_TRIALS})", rem)
+
+    header = [
+        "timestamp", "elapsed_s", "trial_no", "lighting_cond", "lux", "gt_activity",
+        "human_detected", "confidence", "pred_activity", "distance_m",
+        "infer_ms", "fps"
+    ]
 
     batch_stats = []
     done_in_session = 0
     while done_in_session < n_runs:
-        trial_no = next_trial_number(sub_dir, f"uji1_edge_{cond}")
+        trial_no = next_trial_number(sub_dir, prefix)
         ts_str = datetime.now().strftime("%Y%m%d_%H%M%S")
-        csv_path = os.path.join(sub_dir, f"uji1_edge_{cond}_t{trial_no}_{ts_str}.csv")
+        csv_path = os.path.join(sub_dir, f"{prefix}_t{trial_no}_{ts_str}.csv")
 
         countdown(3, f"Uji 1 [{cond}] — Trial #{trial_no} ({done_in_session + 1}/{n_runs})")
-        print(f"🔴 MEREKAM SELAMA {duration:.1f} DETIK (10 Hz)...\n")
+        print(f"🔴 MEREKAM SELAMA {duration:.1f} DETIK (10 Hz)... (Ctrl+C jika ingin batal/stop awal)\n")
 
-        infers, fps_list, confs = [], [], []
+        rows, infers, fps_list, confs = [], [], [], []
         detected_cnt, act_ok_cnt, total_cnt = 0, 0, 0
         t_start = time.time()
 
-        with open(csv_path, "w", newline="", encoding="utf-8") as f:
-            writer = csv.writer(f)
-            writer.writerow([
-                "timestamp", "elapsed_s", "trial_no", "lighting_cond", "lux", "gt_activity",
-                "human_detected", "confidence", "pred_activity", "distance_m",
-                "infer_ms", "fps"
-            ])
+        try:
             while (time.time() - t_start) < duration:
                 snap = node.get_snapshot()
                 info = snap["info"]
@@ -408,7 +440,7 @@ def run_test_1_edge_ai(node, out_dir: str):
                     infers.append(inf_ms)
                     fps_list.append(fps_v)
 
-                    writer.writerow([
+                    rows.append([
                         round(snap["t"], 3), round(elapsed, 3), trial_no, cond, lux_str, gt_act,
                         det, conf if conf is not None else "", act, dist, inf_ms, fps_v
                     ])
@@ -417,35 +449,41 @@ def run_test_1_edge_ai(node, out_dir: str):
                         f"| Act={act:8s} | Infer={inf_ms:4.0f}ms | FPS={fps_v:4.1f}"
                     )
                 time.sleep(0.1)
-
-        reasons = []
-        if total_cnt < 20:
-            reasons.append(f"Sampel terlalu sedikit ({total_cnt} frame) — cek /human_info.")
-        if cond != "redup" and detected_cnt == 0:
-            reasons.append("Tidak ada manusia terdeteksi (persons = 0 sepanjang rekaman).")
-        if reasons and confirm_invalid_retry(csv_path, reasons):
-            continue
+        except KeyboardInterrupt:
+            print("\n⏹️ Perekaman dihentikan lebih awal oleh pengguna.")
 
         inf_avg, inf_sd = mean_sd(infers)
         fps_avg, fps_sd = mean_sd(fps_list)
         conf_avg, _ = mean_sd(confs)
         det_rate = (detected_cnt / max(total_cnt, 1)) * 100.0
         act_acc = (act_ok_cnt / max(total_cnt, 1)) * 100.0
-        batch_stats.append((trial_no, total_cnt, det_rate, conf_avg, inf_avg, fps_avg))
 
         print("\n" + "-" * 72)
-        print(f" 📊 TRIAL #{trial_no} SELESAI ({total_cnt} frame) — {os.path.basename(csv_path)}")
+        print(f" 📊 PRATINJAU TRIAL #{trial_no} ({total_cnt} frame)")
         print(f"    Detection Rate : {det_rate:.1f}% | Confidence : {conf_avg:.3f} | Akurasi {gt_act}: {act_acc:.1f}%")
         print(f"    Inferensi      : {inf_avg:.2f} ± {inf_sd:.2f} ms | Throughput : {fps_avg:.2f} ± {fps_sd:.2f} FPS")
         print("-" * 72)
 
+        reasons = []
+        if total_cnt < 20:
+            reasons.append(f"Sampel terlalu sedikit ({total_cnt} frame) — cek /human_info.")
+        if cond != "redup" and detected_cnt == 0:
+            reasons.append("Tidak ada manusia terdeteksi (persons = 0 sepanjang rekaman).")
+
+        decision = prompt_save_or_retry(csv_path, header, rows, reasons)
+        if decision == "retry":
+            continue
+        if decision == "quit":
+            break
+
+        batch_stats.append((trial_no, total_cnt, det_rate, conf_avg, inf_avg, fps_avg))
         done_in_session += 1
         if not wait_next_trial(done_in_session, n_runs):
             break
 
     if batch_stats:
         print("\n" + "=" * 72)
-        print(f" 📋 REKAP SESI UJI 1 [{cond}] ({len(batch_stats)} Trial):")
+        print(f" 📋 REKAP SESI UJI 1 [{cond}] ({len(batch_stats)} Trial Tersimpan):")
         for r in batch_stats:
             print(f"    Trial #{r[0]}: N={r[1]:3d} | Det={r[2]:5.1f}% | Conf={r[3]:.3f} | Infer={r[4]:5.2f} ms | FPS={r[5]:5.2f}")
         print(f" ➡️ Rata-rata: Det={statistics.mean(r[2] for r in batch_stats):.1f}% | "
@@ -493,6 +531,13 @@ def run_test_2_distance_accuracy(node, out_dir: str):
     rem = max(1, DEFAULT_TRIALS - existing_cnt)
     n_runs = input_int(f"Jumlah trial direkam sekarang (sudah ada {existing_cnt}/{DEFAULT_TRIALS})", rem)
 
+    header = [
+        "timestamp", "elapsed_s", "trial_no", "subject", "height_cm",
+        "true_distance_m", "ratio_h", "ratio_active", "est_distance_m",
+        "abs_error_m", "rel_error_pct", "expected_zone", "pred_zone",
+        "in_corridor", "confidence"
+    ]
+
     batch_stats = []
     done_in_session = 0
     while done_in_session < n_runs:
@@ -501,19 +546,12 @@ def run_test_2_distance_accuracy(node, out_dir: str):
         csv_path = os.path.join(sub_dir, f"{prefix}_t{trial_no}_{subject}_{ts_str}.csv")
 
         countdown(3, f"Subjek {subject} di jarak {d_true:.2f} m — Trial #{trial_no} ({done_in_session + 1}/{n_runs})")
-        print(f"🔴 MEREKAM SELAMA {duration:.1f} DETIK (10 Hz)...\n")
+        print(f"🔴 MEREKAM SELAMA {duration:.1f} DETIK (10 Hz)... (Ctrl+C jika ingin batal/stop awal)\n")
 
-        dists, ratios_h, abs_errs, rel_errs, zone_preds = [], [], [], [], []
+        rows, dists, ratios_h, abs_errs, rel_errs, zone_preds = [], [], [], [], [], []
         t_start = time.time()
 
-        with open(csv_path, "w", newline="", encoding="utf-8") as f:
-            writer = csv.writer(f)
-            writer.writerow([
-                "timestamp", "elapsed_s", "trial_no", "subject", "height_cm",
-                "true_distance_m", "ratio_h", "ratio_active", "est_distance_m",
-                "abs_error_m", "rel_error_pct", "expected_zone", "pred_zone",
-                "in_corridor", "confidence"
-            ])
+        try:
             while (time.time() - t_start) < duration:
                 snap = node.get_snapshot()
                 info = snap["info"]
@@ -529,7 +567,7 @@ def run_test_2_distance_accuracy(node, out_dir: str):
                     err_abs = abs(d_est - d_true)
                     err_rel = (err_abs / max(d_true, 1e-6)) * 100.0
 
-                    writer.writerow([
+                    rows.append([
                         round(snap["t"], 3), round(elapsed, 3), trial_no, subject, height_cm,
                         round(d_true, 3), r_h, r_act, round(d_est, 3),
                         round(err_abs, 4), round(err_rel, 2), exp_zone, z_pred,
@@ -547,33 +585,39 @@ def run_test_2_distance_accuracy(node, out_dir: str):
                         f"| err={err_abs*100:4.1f}cm ({err_rel:4.1f}%) | h/H={r_h} | Zona={z_pred}"
                     )
                 time.sleep(0.1)
+        except KeyboardInterrupt:
+            print("\n⏹️ Perekaman dihentikan lebih awal oleh pengguna.")
+
+        d_mean, d_sd = mean_sd(dists)
+        rh_mean, _ = mean_sd(ratios_h)
+        mae = statistics.mean(abs_errs) if abs_errs else 0.0
+        rmse = math.sqrt(sum(e * e for e in abs_errs) / len(abs_errs)) if abs_errs else 0.0
+        mape = statistics.mean(rel_errs) if rel_errs else 0.0
+        zone_acc = (sum(1 for z in zone_preds if z == exp_zone) / len(zone_preds)) * 100.0 if zone_preds else 0.0
+
+        print("\n" + "-" * 72)
+        print(f" 📊 PRATINJAU TRIAL #{trial_no} ({d_true:.2f} m, N={len(dists)})")
+        print(f"    d_est={d_mean:.3f} ± {d_sd:.3f} m | h/H={rh_mean:.3f} | MAE={mae:.3f} m | MAPE={mape:.2f}% | Zona={zone_acc:.1f}%")
+        print("-" * 72)
 
         reasons = []
         if len(dists) < 15:
             reasons.append(f"Sampel jarak valid terlalu sedikit ({len(dists)} frame). Pastikan subjek berada di tengah koridor.")
-        if reasons and confirm_invalid_retry(csv_path, reasons):
+
+        decision = prompt_save_or_retry(csv_path, header, rows, reasons)
+        if decision == "retry":
             continue
+        if decision == "quit":
+            break
 
-        d_mean, d_sd = mean_sd(dists)
-        rh_mean, _ = mean_sd(ratios_h)
-        mae = statistics.mean(abs_errs)
-        rmse = math.sqrt(sum(e * e for e in abs_errs) / len(abs_errs))
-        mape = statistics.mean(rel_errs)
-        zone_acc = (sum(1 for z in zone_preds if z == exp_zone) / len(zone_preds)) * 100.0
         batch_stats.append((trial_no, len(dists), d_mean, mae, rmse, mape, zone_acc))
-
-        print("\n" + "-" * 72)
-        print(f" 📊 TRIAL #{trial_no} ({d_true:.2f} m, N={len(dists)}) — {os.path.basename(csv_path)}")
-        print(f"    d_est={d_mean:.3f} ± {d_sd:.3f} m | h/H={rh_mean:.3f} | MAE={mae:.3f} m | MAPE={mape:.2f}% | Zona={zone_acc:.1f}%")
-        print("-" * 72)
-
         done_in_session += 1
         if not wait_next_trial(done_in_session, n_runs):
             break
 
     if batch_stats:
         print("\n" + "=" * 72)
-        print(f" 📋 REKAP SESI UJI 2 — JARAK {d_true:.2f} m ({len(batch_stats)} Trial):")
+        print(f" 📋 REKAP SESI UJI 2 — JARAK {d_true:.2f} m ({len(batch_stats)} Trial Tersimpan):")
         for r in batch_stats:
             print(f"    Trial #{r[0]}: N={r[1]:2d} | d_est={r[2]:.3f}m | MAE={r[3]:.3f}m | RMSE={r[4]:.3f}m | MAPE={r[5]:5.2f}% | Zona={r[6]:5.1f}%")
         print(f" ➡️ Gabungan: MAE={statistics.mean(r[3] for r in batch_stats):.3f} m | "
@@ -616,6 +660,12 @@ def run_test_3_corridor_selectivity(node, out_dir: str):
     rem = max(1, DEFAULT_TRIALS - existing_cnt)
     n_runs = input_int(f"Jumlah trial direkam sekarang (sudah ada {existing_cnt}/{DEFAULT_TRIALS})", rem)
 
+    header = [
+        "timestamp", "elapsed_s", "trial_no", "scenario", "expected_in_corridor",
+        "expected_state", "persons_total", "corridor_persons",
+        "target_in_corridor", "distance_m", "fsm_state", "human_status"
+    ]
+
     batch_stats = []
     done_in_session = 0
     while done_in_session < n_runs:
@@ -624,18 +674,12 @@ def run_test_3_corridor_selectivity(node, out_dir: str):
         csv_path = os.path.join(sub_dir, f"{prefix}_t{trial_no}_{ts_str}.csv")
 
         countdown(3, f"{desc} — Trial #{trial_no} ({done_in_session + 1}/{n_runs})")
-        print(f"🔴 MEREKAM SELAMA {duration:.1f} DETIK (10 Hz)...\n")
+        print(f"🔴 MEREKAM SELAMA {duration:.1f} DETIK (10 Hz)... (Ctrl+C jika ingin batal/stop awal)\n")
 
-        records = []
+        rows, records = [], []
         t_start = time.time()
 
-        with open(csv_path, "w", newline="", encoding="utf-8") as f:
-            writer = csv.writer(f)
-            writer.writerow([
-                "timestamp", "elapsed_s", "trial_no", "scenario", "expected_in_corridor",
-                "expected_state", "persons_total", "corridor_persons",
-                "target_in_corridor", "distance_m", "fsm_state", "human_status"
-            ])
+        try:
             while (time.time() - t_start) < duration:
                 snap = node.get_snapshot()
                 info = snap["info"]
@@ -648,7 +692,7 @@ def run_test_3_corridor_selectivity(node, out_dir: str):
                     st = snap["state"]
                     h_status = snap["status"]
 
-                    writer.writerow([
+                    rows.append([
                         round(snap["t"], 3), round(elapsed, 3), trial_no, label, exp_in_corr,
                         exp_state, n_p, n_c, in_c, dist, st, h_status
                     ])
@@ -658,32 +702,38 @@ def run_test_3_corridor_selectivity(node, out_dir: str):
                         f"| Dist={str(dist):>5s}m | FSM={st}"
                     )
                 time.sleep(0.1)
-
-        reasons = []
-        if len(records) < 15:
-            reasons.append(f"Sampel terlalu sedikit ({len(records)} frame).")
-        if records and max(r[2] for r in records) == 0:
-            reasons.append("Manusia tidak terlihat kamera sama sekali (persons = 0).")
-        if reasons and confirm_invalid_retry(csv_path, reasons):
-            continue
+        except KeyboardInterrupt:
+            print("\n⏹️ Perekaman dihentikan lebih awal oleh pengguna.")
 
         n_tot = len(records)
-        corr_ok_pct = (sum(1 for r in records if r[0] == exp_in_corr) / n_tot) * 100.0
-        state_ok_pct = (sum(1 for r in records if r[1] == exp_state) / n_tot) * 100.0
-        batch_stats.append((trial_no, n_tot, corr_ok_pct, state_ok_pct))
+        corr_ok_pct = (sum(1 for r in records if r[0] == exp_in_corr) / n_tot) * 100.0 if n_tot else 0.0
+        state_ok_pct = (sum(1 for r in records if r[1] == exp_state) / n_tot) * 100.0 if n_tot else 0.0
 
         print("\n" + "-" * 72)
-        print(f" 📊 TRIAL #{trial_no} ({label}, N={n_tot}) — {os.path.basename(csv_path)}")
+        print(f" 📊 PRATINJAU TRIAL #{trial_no} ({label}, N={n_tot})")
         print(f"    Akurasi Koridor : {corr_ok_pct:.1f}% | Kecocokan FSM ({exp_state}): {state_ok_pct:.1f}%")
         print("-" * 72)
 
+        reasons = []
+        if n_tot < 15:
+            reasons.append(f"Sampel terlalu sedikit ({n_tot} frame).")
+        if records and max(r[2] for r in records) == 0:
+            reasons.append("Manusia tidak terlihat kamera sama sekali (persons = 0).")
+
+        decision = prompt_save_or_retry(csv_path, header, rows, reasons)
+        if decision == "retry":
+            continue
+        if decision == "quit":
+            break
+
+        batch_stats.append((trial_no, n_tot, corr_ok_pct, state_ok_pct))
         done_in_session += 1
         if not wait_next_trial(done_in_session, n_runs):
             break
 
     if batch_stats:
         print("\n" + "=" * 72)
-        print(f" 📋 REKAP SESI UJI 3 [{label}] ({len(batch_stats)} Trial):")
+        print(f" 📋 REKAP SESI UJI 3 [{label}] ({len(batch_stats)} Trial Tersimpan):")
         for r in batch_stats:
             print(f"    Trial #{r[0]}: N={r[1]:2d} | Akurasi Koridor={r[2]:5.1f}% | FSM OK={r[3]:5.1f}%")
         print(f" ➡️ Rata-rata: Koridor={statistics.mean(r[2] for r in batch_stats):.1f}% | FSM={statistics.mean(r[3] for r in batch_stats):.1f}%")
@@ -732,6 +782,13 @@ def run_test_4_activity_accuracy(node, out_dir: str):
     rem = max(1, DEFAULT_TRIALS - existing_cnt)
     n_runs = input_int(f"Jumlah trial direkam sekarang (sudah ada {existing_cnt}/{DEFAULT_TRIALS})", rem)
 
+    header = [
+        "timestamp", "elapsed_s", "trial_no", "mode_tag", "gt_activity", "gt_direction",
+        "pred_activity", "pred_direction", "speed_m_s", "robot_v_odom",
+        "distance_m", "in_corridor", "n_persons", "corridor_persons",
+        "fsm_state", "infer_ms", "fps"
+    ]
+
     batch_stats = []
     done_in_session = 0
     while done_in_session < n_runs:
@@ -740,19 +797,12 @@ def run_test_4_activity_accuracy(node, out_dir: str):
         csv_path = os.path.join(sub_dir, f"{prefix}_t{trial_no}_{ts_str}.csv")
 
         countdown(3, f"{desc} — Trial #{trial_no} ({done_in_session + 1}/{n_runs})")
-        print(f"🔴 MEREKAM SELAMA {duration:.1f} DETIK (10 Hz)...\n")
+        print(f"🔴 MEREKAM SELAMA {duration:.1f} DETIK (10 Hz)... (Ctrl+C jika ingin batal/stop awal)\n")
 
-        records = []
+        rows, records = [], []
         t_start = time.time()
 
-        with open(csv_path, "w", newline="", encoding="utf-8") as f:
-            writer = csv.writer(f)
-            writer.writerow([
-                "timestamp", "elapsed_s", "trial_no", "mode_tag", "gt_activity", "gt_direction",
-                "pred_activity", "pred_direction", "speed_m_s", "robot_v_odom",
-                "distance_m", "in_corridor", "n_persons", "corridor_persons",
-                "fsm_state", "infer_ms", "fps"
-            ])
+        try:
             while (time.time() - t_start) < duration:
                 snap = node.get_snapshot()
                 info = snap["info"]
@@ -770,7 +820,7 @@ def run_test_4_activity_accuracy(node, out_dir: str):
                     fps = float(info.get("fps", 0) or 0)
                     elapsed = time.time() - t_start
 
-                    writer.writerow([
+                    rows.append([
                         round(snap["t"], 3), round(elapsed, 3), trial_no, tag, gt_activity, gt_dir,
                         p_act, p_dir, p_spd, round(rob_v, 3), dist, in_corr, n_p, n_c,
                         state, infer, fps
@@ -784,26 +834,15 @@ def run_test_4_activity_accuracy(node, out_dir: str):
                         f"v_rob={rob_v:.2f} | d={str(dist):>5s}m | N={n_p} | FSM={state}"
                     )
                 time.sleep(0.1)
-
-        # Validasi kualitas protokol otomatis
-        reasons = []
-        if len(records) < 15:
-            reasons.append(f"Sampel terlalu sedikit ({len(records)} frame).")
-        if records and max(r["n_p"] for r in records) == 0:
-            reasons.append("Tidak ada manusia terdeteksi (n_persons = 0).")
-        if tag == "ego_motion" and records and max(abs(r["rob_v"]) for r in records) < 0.08:
-            reasons.append("Robot belum melaju (max |v_odom| < 0.08 m/s) — protokol ego-motion tidak terpicu!")
-        if tag == "multi_person" and records and max(r["n_p"] for r in records) < 2:
-            reasons.append("Jumlah orang terdeteksi < 2 — pastikan 2 orang berada di dalam FOV kamera.")
-        if reasons and confirm_invalid_retry(csv_path, reasons):
-            continue
+        except KeyboardInterrupt:
+            print("\n⏹️ Perekaman dihentikan lebih awal oleh pengguna.")
 
         n_total = len(records)
         act_ok = sum(1 for r in records if r["act"] == gt_activity)
-        act_acc = (act_ok / n_total) * 100.0
+        act_acc = (act_ok / n_total) * 100.0 if n_total else 0.0
         if gt_activity == "WALKING" and gt_dir != "ANY":
             dir_ok = sum(1 for r in records if r["act"] == gt_activity and r["dir"] == gt_dir)
-            dir_acc = (dir_ok / n_total) * 100.0
+            dir_acc = (dir_ok / n_total) * 100.0 if n_total else 0.0
         else:
             dir_acc = act_acc
 
@@ -817,22 +856,38 @@ def run_test_4_activity_accuracy(node, out_dir: str):
         else:
             steady_acc = 0.0
 
-        batch_stats.append((trial_no, n_total, act_acc, dir_acc, steady_acc))
         print("\n" + "-" * 72)
-        print(f" 📊 TRIAL #{trial_no} [{slug}] (N={n_total}) — {os.path.basename(csv_path)}")
+        print(f" 📊 PRATINJAU TRIAL #{trial_no} [{slug}] (N={n_total})")
         print(f"    Akurasi Aktivitas : {act_acc:.1f}% | Aktivitas+Arah : {dir_acc:.1f}% | Steady (>={steady_start_s:.1f}s) : {steady_acc:.1f}%")
-        if exp_fsm_multi:
+        if exp_fsm_multi and n_total:
             fsm_match = (sum(1 for r in records if r["state"] == exp_fsm_multi) / n_total) * 100.0
             print(f"    Ketepatan FSM ({exp_fsm_multi}): {fsm_match:.1f}%")
         print("-" * 72)
 
+        reasons = []
+        if n_total < 15:
+            reasons.append(f"Sampel terlalu sedikit ({n_total} frame).")
+        if records and max(r["n_p"] for r in records) == 0:
+            reasons.append("Tidak ada manusia terdeteksi (n_persons = 0).")
+        if tag == "ego_motion" and records and max(abs(r["rob_v"]) for r in records) < 0.08:
+            reasons.append("Robot belum melaju (max |v_odom| < 0.08 m/s) — protokol ego-motion tidak terpicu!")
+        if tag == "multi_person" and records and max(r["n_p"] for r in records) < 2:
+            reasons.append("Jumlah orang terdeteksi < 2 — pastikan 2 orang berada di dalam FOV kamera.")
+
+        decision = prompt_save_or_retry(csv_path, header, rows, reasons)
+        if decision == "retry":
+            continue
+        if decision == "quit":
+            break
+
+        batch_stats.append((trial_no, n_total, act_acc, dir_acc, steady_acc))
         done_in_session += 1
         if not wait_next_trial(done_in_session, n_runs):
             break
 
     if batch_stats:
         print("\n" + "=" * 72)
-        print(f" 📋 REKAP SESI UJI 4 [{slug}] ({len(batch_stats)} Trial):")
+        print(f" 📋 REKAP SESI UJI 4 [{slug}] ({len(batch_stats)} Trial Tersimpan):")
         for r in batch_stats:
             print(f"    Trial #{r[0]}: N={r[1]:2d} | Act={r[2]:5.1f}% | Act+Dir={r[3]:5.1f}% | Steady={r[4]:5.1f}%")
         print(f" ➡️ Rata-rata: Act={statistics.mean(r[2] for r in batch_stats):.1f}% | "
@@ -872,6 +927,12 @@ def run_test_5_fsm_stability(node, out_dir: str):
     rem = max(1, DEFAULT_TRIALS - existing_cnt)
     n_runs = input_int(f"Jumlah trial direkam sekarang (sudah ada {existing_cnt}/{DEFAULT_TRIALS})", rem)
 
+    header = [
+        "timestamp", "elapsed_s", "trial_no", "scenario", "ratio_active",
+        "t_med", "t_near", "in_corridor", "zone",
+        "raw_state_no_hyst", "fsm_state_actual", "human_nav_mode"
+    ]
+
     batch_stats = []
     done_in_session = 0
     while done_in_session < n_runs:
@@ -880,18 +941,12 @@ def run_test_5_fsm_stability(node, out_dir: str):
         csv_path = os.path.join(sub_dir, f"{prefix}_t{trial_no}_{ts_str}.csv")
 
         countdown(3, f"{desc} — Trial #{trial_no} ({done_in_session + 1}/{n_runs})")
-        print(f"🔴 MEREKAM SELAMA {duration:.1f} DETIK (20 Hz)...\n")
+        print(f"🔴 MEREKAM SELAMA {duration:.1f} DETIK (20 Hz)... (Ctrl+C jika ingin batal/stop awal)\n")
 
-        fsm_states, raw_states = [], []
+        rows, fsm_states, raw_states = [], [], []
         t_start = time.time()
 
-        with open(csv_path, "w", newline="", encoding="utf-8") as f:
-            writer = csv.writer(f)
-            writer.writerow([
-                "timestamp", "elapsed_s", "trial_no", "scenario", "ratio_active",
-                "t_med", "t_near", "in_corridor", "zone",
-                "raw_state_no_hyst", "fsm_state_actual", "human_nav_mode"
-            ])
+        try:
             while (time.time() - t_start) < duration:
                 snap = node.get_snapshot()
                 info = snap["info"]
@@ -905,7 +960,7 @@ def run_test_5_fsm_stability(node, out_dir: str):
                     st_actual = snap["state"]
                     st_raw = raw_state_without_hysteresis(ratio, t_med=t_med, t_near=t_near, in_corridor=in_c)
 
-                    writer.writerow([
+                    rows.append([
                         round(snap["t"], 3), round(elapsed, 3), trial_no, label,
                         ratio if ratio is not None else "",
                         t_med, t_near, in_c, zone, st_raw, st_actual, snap["nav_mode"]
@@ -915,25 +970,31 @@ def run_test_5_fsm_stability(node, out_dir: str):
                     r_str = f"{ratio:.3f}" if ratio is not None else " None"
                     print(f"[T{trial_no} | {elapsed:5.2f}s] r={r_str} | Zona={zone:6s} | Raw={st_raw:13s} | FSM={st_actual}")
                 time.sleep(0.05)
+        except KeyboardInterrupt:
+            print("\n⏹️ Perekaman dihentikan lebih awal oleh pengguna.")
 
         raw_trans = count_state_transitions(raw_states)
         fsm_trans = count_state_transitions(fsm_states)
+        red_pct = ((raw_trans - fsm_trans) / raw_trans * 100.0) if raw_trans > 0 else 0.0
+
+        print("\n" + "-" * 72)
+        print(f" 📊 PRATINJAU TRIAL #{trial_no} [{label}] (N={len(fsm_states)})")
+        print(f"    Transisi Raw={raw_trans} | FSM={fsm_trans} | Reduksi Chattering={red_pct:.1f}%")
+        print("-" * 72)
+
         reasons = []
         if len(fsm_states) < 50:
             reasons.append(f"Sampel terlalu sedikit ({len(fsm_states)} frame).")
         if raw_trans == 0:
             reasons.append("0 transisi mentah! Subjek tidak melintasi ambang batas zona saat perekaman.")
-        if reasons and confirm_invalid_retry(csv_path, reasons):
+
+        decision = prompt_save_or_retry(csv_path, header, rows, reasons)
+        if decision == "retry":
             continue
+        if decision == "quit":
+            break
 
-        red_pct = ((raw_trans - fsm_trans) / raw_trans * 100.0) if raw_trans > 0 else 0.0
         batch_stats.append((trial_no, raw_trans, fsm_trans, red_pct))
-
-        print("\n" + "-" * 72)
-        print(f" 📊 TRIAL #{trial_no} [{label}] — {os.path.basename(csv_path)}")
-        print(f"    Transisi Raw={raw_trans} | FSM={fsm_trans} | Reduksi Chattering={red_pct:.1f}%")
-        print("-" * 72)
-
         done_in_session += 1
         if not wait_next_trial(done_in_session, n_runs):
             break
@@ -943,7 +1004,7 @@ def run_test_5_fsm_stability(node, out_dir: str):
         tot_fsm = sum(r[2] for r in batch_stats)
         agg_red = ((tot_raw - tot_fsm) / tot_raw * 100.0) if tot_raw > 0 else 0.0
         print("\n" + "=" * 72)
-        print(f" 📋 REKAP SESI UJI 5 [{label}] ({len(batch_stats)} Trial):")
+        print(f" 📋 REKAP SESI UJI 5 [{label}] ({len(batch_stats)} Trial Tersimpan):")
         for r in batch_stats:
             print(f"    Trial #{r[0]}: Raw={r[1]:2d} | FSM={r[2]:2d} | Reduksi={r[3]:5.1f}%")
         print(f" ➡️ Agregat: Raw={tot_raw} -> FSM={tot_fsm} | Reduksi Agregat={agg_red:.1f}%")
@@ -989,6 +1050,13 @@ def run_test_6_response_and_fsm_cycle(node, out_dir: str):
         duration = input_float("Durasi maks per trial (detik, bisa Ctrl+C setelah selesai)", 45.0)
         sample_dt = 0.10  # 10 Hz
 
+    header = [
+        "elapsed_s", "trial_no", "scenario", "human_state", "human_nav_mode",
+        "activity", "direction", "distance_m",
+        "cmd_vel_raw", "cmd_vel_safe", "odom_linear_v",
+        "clearance_m", "info_age_s", "voice_queue"
+    ]
+
     batch_stats = []
     done_in_session = 0
     while done_in_session < n_runs:
@@ -999,10 +1067,12 @@ def run_test_6_response_and_fsm_cycle(node, out_dir: str):
         input(f"\nSiap Uji {code.upper()} — Trial #{trial_no} ({done_in_session + 1}/{n_runs})? Tekan ENTER untuk mulai rekam (Ctrl+C jika selesai lebih cepat)...")
         print(f"🔴 MEREKAM [{code.upper()} — Trial #{trial_no}] ({int(round(1.0 / sample_dt))} Hz)...\n")
 
+        rows = []
         t_start = time.time()
         max_cmd_in = 0.0
         reached_safe_stop = False
         safe_stop_t = None
+        c_safe_at_stop = 0.0
         first_drop_ms = None
         brake_cmd_ms = None
         brake_phys_ms = None
@@ -1015,78 +1085,84 @@ def run_test_6_response_and_fsm_cycle(node, out_dir: str):
         max_v_bypass = 0.0
         prev_mode = None
 
-        with open(csv_path, "w", newline="", encoding="utf-8") as f:
-            writer = csv.writer(f)
-            writer.writerow([
-                "elapsed_s", "trial_no", "scenario", "human_state", "human_nav_mode",
-                "activity", "direction", "distance_m",
-                "cmd_vel_raw", "cmd_vel_safe", "odom_linear_v",
-                "clearance_m", "info_age_s", "voice_queue"
-            ])
-            try:
-                while (time.time() - t_start) < duration:
-                    snap = node.get_snapshot()
-                    elapsed = time.time() - t_start
-                    st = snap["state"]
-                    nav_mode = snap["nav_mode"]
-                    info = snap["info"]
-                    act = info.get("activity", "NONE")
-                    dr = info.get("direction", "UNKNOWN")
-                    dist = info.get("distance_m", "")
-                    c_in = snap["cmd_in"]
-                    c_safe = snap["cmd_safe"]
-                    odom_v = snap["odom_v"]
-                    clr = snap["clearance_m"]
-                    v_q = snap["voice"].get("queue_size", 0)
+        try:
+            while (time.time() - t_start) < duration:
+                snap = node.get_snapshot()
+                elapsed = time.time() - t_start
+                st = snap["state"]
+                nav_mode = snap["nav_mode"]
+                info = snap["info"]
+                act = info.get("activity", "NONE")
+                dr = info.get("direction", "UNKNOWN")
+                dist = info.get("distance_m", "")
+                c_in = snap["cmd_in"]
+                c_safe = snap["cmd_safe"]
+                odom_v = snap["odom_v"]
+                clr = snap["clearance_m"]
+                v_q = snap["voice"].get("queue_size", 0)
 
-                    max_cmd_in = max(max_cmd_in, abs(c_in))
-                    if clr is not None:
-                        min_clr = clr if min_clr is None else min(min_clr, clr)
+                max_cmd_in = max(max_cmd_in, abs(c_in))
+                if clr is not None:
+                    min_clr = clr if min_clr is None else min(min_clr, clr)
 
-                    writer.writerow([
-                        round(elapsed, 3), trial_no, code, st, nav_mode, act, dr, dist,
-                        round(c_in, 3), round(c_safe, 3), round(odom_v, 3),
-                        round(clr, 3) if clr is not None else "",
-                        round(snap["info_age"], 2), v_q
-                    ])
+                rows.append([
+                    round(elapsed, 3), trial_no, code, st, nav_mode, act, dr, dist,
+                    round(c_in, 3), round(c_safe, 3), round(odom_v, 3),
+                    round(clr, 3) if clr is not None else "",
+                    round(snap["info_age"], 2), v_q
+                ])
 
-                    if st == "SAFE_STOP":
-                        reached_safe_stop = True
-                        if safe_stop_t is None:
-                            safe_stop_t = snap["t"]
-                            c_safe_at_stop = abs(c_safe)
-                    if safe_stop_t is not None:
-                        if first_drop_ms is None and abs(c_safe) < max(0.01, c_safe_at_stop - 0.01):
-                            first_drop_ms = (snap["t"] - safe_stop_t) * 1000.0
-                        if brake_cmd_ms is None and abs(c_safe) < 0.01:
-                            brake_cmd_ms = (snap["t"] - safe_stop_t) * 1000.0
-                        if brake_phys_ms is None and abs(odom_v) < 0.01:
-                            brake_phys_ms = (snap["t"] - safe_stop_t) * 1000.0
-                            stop_clearance_m = clr
+                if st == "SAFE_STOP":
+                    reached_safe_stop = True
+                    if safe_stop_t is None:
+                        safe_stop_t = snap["t"]
+                        c_safe_at_stop = abs(c_safe)
+                if safe_stop_t is not None:
+                    if first_drop_ms is None and abs(c_safe) < max(0.01, c_safe_at_stop - 0.01):
+                        first_drop_ms = (snap["t"] - safe_stop_t) * 1000.0
+                    if brake_cmd_ms is None and abs(c_safe) < 0.01:
+                        brake_cmd_ms = (snap["t"] - safe_stop_t) * 1000.0
+                    if brake_phys_ms is None and abs(odom_v) < 0.01:
+                        brake_phys_ms = (snap["t"] - safe_stop_t) * 1000.0
+                        stop_clearance_m = clr
 
-                    if (nav_mode == "WAIT_HUMAN" or st == "SAFE_STOP") and t_wait_human is None:
-                        t_wait_human = elapsed
-                    if t_wait_human is not None:
-                        if t_bypass_start is None and nav_mode == "BYPASS_HUMAN":
-                            t_bypass_start = elapsed
-                        if nav_mode == "BYPASS_HUMAN":
-                            max_v_bypass = max(max_v_bypass, abs(c_safe))
-                        if t_resume_normal is None and nav_mode == "NORMAL" and st == "NORMAL" and (elapsed - t_wait_human) > 1.0:
-                            t_resume_normal = elapsed
+                if (nav_mode == "WAIT_HUMAN" or st == "SAFE_STOP") and t_wait_human is None:
+                    t_wait_human = elapsed
+                if t_wait_human is not None:
+                    if t_bypass_start is None and nav_mode == "BYPASS_HUMAN":
+                        t_bypass_start = elapsed
+                    if nav_mode == "BYPASS_HUMAN":
+                        max_v_bypass = max(max_v_bypass, abs(c_safe))
+                    if t_resume_normal is None and nav_mode == "NORMAL" and st == "NORMAL" and (elapsed - t_wait_human) > 1.0:
+                        t_resume_normal = elapsed
 
-                    if nav_mode != prev_mode:
-                        print(f"  >>> [T{trial_no} | {elapsed:5.2f}s] MODE: {prev_mode} -> {nav_mode} (state={st}, act={act})")
-                        prev_mode = nav_mode
-                    elif code == "6a" or int(elapsed * 10) % 5 == 0:
-                        print(
-                            f"[T{trial_no} | {elapsed:5.2f}s] {st:13s} | {nav_mode:12s} | cmd_in:{c_in:4.2f} "
-                            f"| safe:{c_safe:4.2f} | odom:{odom_v:4.2f} | clr:{f'{clr:.2f}m' if clr is not None else '-'}"
-                        )
-                    time.sleep(sample_dt)
-            except KeyboardInterrupt:
-                pass
+                if nav_mode != prev_mode:
+                    print(f"  >>> [T{trial_no} | {elapsed:5.2f}s] MODE: {prev_mode} -> {nav_mode} (state={st}, act={act})")
+                    prev_mode = nav_mode
+                elif code == "6a" or int(elapsed * 10) % 5 == 0:
+                    print(
+                        f"[T{trial_no} | {elapsed:5.2f}s] {st:13s} | {nav_mode:12s} | cmd_in:{c_in:4.2f} "
+                        f"| safe:{c_safe:4.2f} | odom:{odom_v:4.2f} | clr:{f'{clr:.2f}m' if clr is not None else '-'}"
+                    )
+                time.sleep(sample_dt)
+        except KeyboardInterrupt:
+            print("\n⏹️ Perekaman dihentikan oleh pengguna.")
 
-        # Validasi protokol otomatis
+        print("\n" + "-" * 72)
+        print(f" 📊 PRATINJAU TRIAL #{trial_no} [{code.upper()}] ({len(rows)} baris)")
+        if code == "6a":
+            print(f"    Ls2c (first drop) : {f'{first_drop_ms:.1f} ms' if first_drop_ms is not None else '-'} | "
+                  f"cmd=0 : {f'{brake_cmd_ms:.1f} ms' if brake_cmd_ms is not None else '-'} | "
+                  f"odom=0 : {f'{brake_phys_ms:.1f} ms' if brake_phys_ms is not None else '-'}")
+            print(f"    Clearance saat stop : {f'{stop_clearance_m:.2f} m' if stop_clearance_m is not None else '-'} | "
+                  f"Min Clearance : {f'{min_clr:.2f} m' if min_clr is not None else '-'}")
+        else:
+            dt_bypass = (t_bypass_start - t_wait_human) if (t_bypass_start is not None and t_wait_human is not None) else None
+            print(f"    WAIT start={f'{t_wait_human:.2f}s' if t_wait_human is not None else '-'} | "
+                  f"WAIT->BYPASS={f'{dt_bypass:.2f}s' if dt_bypass is not None else '-'} | "
+                  f"v_max_bypass={max_v_bypass:.2f} m/s | Min Clr={f'{min_clr:.2f}m' if min_clr is not None else '-'}")
+        print("-" * 72)
+
         reasons = []
         if code == "6a":
             if max_cmd_in < 0.05:
@@ -1104,33 +1180,20 @@ def run_test_6_response_and_fsm_cycle(node, out_dir: str):
             if t_bypass_start is None:
                 reasons.append("Fase BYPASS_HUMAN tidak tercapai (pastikan manusia bertahan >= 15 detik).")
 
-        if reasons and confirm_invalid_retry(csv_path, reasons):
+        decision = prompt_save_or_retry(csv_path, header, rows, reasons)
+        if decision == "retry":
             continue
+        if decision == "quit":
+            break
 
-        print("\n" + "-" * 72)
-        print(f" 📊 TRIAL #{trial_no} [{code.upper()}] — {os.path.basename(csv_path)}")
-        if code == "6a":
-            print(f"    Ls2c (first drop) : {f'{first_drop_ms:.1f} ms' if first_drop_ms is not None else '-'} | "
-                  f"cmd=0 : {f'{brake_cmd_ms:.1f} ms' if brake_cmd_ms is not None else '-'} | "
-                  f"odom=0 : {f'{brake_phys_ms:.1f} ms' if brake_phys_ms is not None else '-'}")
-            print(f"    Clearance saat stop : {f'{stop_clearance_m:.2f} m' if stop_clearance_m is not None else '-'} | "
-                  f"Min Clearance : {f'{min_clr:.2f} m' if min_clr is not None else '-'}")
-            batch_stats.append((trial_no, first_drop_ms or 0.0, brake_phys_ms or 0.0, stop_clearance_m or 0.0))
-        else:
-            dt_bypass = (t_bypass_start - t_wait_human) if (t_bypass_start is not None and t_wait_human is not None) else None
-            print(f"    WAIT start={f'{t_wait_human:.2f}s' if t_wait_human is not None else '-'} | "
-                  f"WAIT->BYPASS={f'{dt_bypass:.2f}s' if dt_bypass is not None else '-'} | "
-                  f"v_max_bypass={max_v_bypass:.2f} m/s | Min Clr={f'{min_clr:.2f}m' if min_clr is not None else '-'}")
-            batch_stats.append((trial_no, dt_bypass or 0.0, max_v_bypass, min_clr or 0.0))
-        print("-" * 72)
-
+        batch_stats.append(trial_no)
         done_in_session += 1
         if not wait_next_trial(done_in_session, n_runs):
             break
 
     if batch_stats:
         print("\n" + "=" * 72)
-        print(f" 📋 REKAP SESI UJI 6 [{code.upper()}] ({len(batch_stats)} Trial) Selesai!")
+        print(f" 📋 REKAP SESI UJI 6 [{code.upper()}] ({len(batch_stats)} Trial Tersimpan) Selesai!")
         print("=" * 72)
 
 
@@ -1235,7 +1298,7 @@ def main():
     try:
         while rclpy.ok():
             print("\n" + "=" * 72)
-            print(" 🧪 SUITE PENGUJIAN HUMAN-AWARE BEHAVIOR AMR V2 (TARGET 5 TRIAL/UJI)")
+            print(" 🧪 SUITE PENGUJIAN HUMAN-AWARE BEHAVIOR AMR V2 (KONFIRMASI SIMPAN)")
             print("=" * 72)
             print("  [1] Uji 1 : Deteksi Manusia & Performa Edge AI (YOLO11n-Pose)")
             print("  [2] Uji 2 : Akurasi Estimasi Jarak Monokular & Zona Kedekatan")
