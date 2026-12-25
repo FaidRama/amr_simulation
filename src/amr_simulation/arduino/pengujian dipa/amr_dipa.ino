@@ -31,7 +31,7 @@ const bool INVERT_ENC_R   = true;
 
 // ====================== 3. PARAMETER FISIK ROBOT =========================
 const float WHEEL_DIAMETER = 0.125; // meter (12.5 cm)
-const float WHEEL_BASE_B   = 0.458; // meter (45.8 cm)
+const float WHEEL_BASE_B   = 0.462; // meter (45.8 cm)
 const float CPR_WHEEL      = 356.3; // Ticks per revolusi PG36 (7 PPR * 50.9 gearbox)
 
 // ====================== 4. GAIN KENDALI PI ===============================
