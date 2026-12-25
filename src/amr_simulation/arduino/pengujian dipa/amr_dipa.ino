@@ -31,7 +31,7 @@ const bool INVERT_ENC_R   = true;
 
 // ====================== 3. PARAMETER FISIK ROBOT =========================
 const float WHEEL_DIAMETER = 0.125; // meter (12.5 cm)
-const float WHEEL_BASE_B   = 0.462; // meter (45.8 cm)
+const float WHEEL_BASE_B   = 0.462; // meter (46.2 cm)
 const float CPR_WHEEL      = 356.3; // Ticks per revolusi PG36 (7 PPR * 50.9 gearbox)
 
 // ====================== 4. GAIN KENDALI PI ===============================
@@ -478,26 +478,58 @@ void loop() {
         modePengujian = 0;
       }
     } else if (modePengujian == 5) {
-      // 3. Persegi Tertutup (4x2m = 8m)
+      // 3. Persegi Tertutup (4x2m = 8m) dengan Jeda Berhenti 0.5 Detik di Setiap Sudut
       static float markX = 0, markY = 0, markTheta = 0;
-      if (stepPersegi % 2 == 1) {
+      static bool sedangJeda = false;
+      static unsigned long waktuJedaMulai = 0;
+      const unsigned long DURASI_JEDA_MS = 500; // Berhenti 0.5 detik setiap transisi
+
+      if (sedangJeda) {
+        // Tahan robot diam penuh & bersihkan akumulasi integral PI
+        hitungInverseKinematics(0, 0);
+        driveMotors(0, 0);
+        setpoint_L = 0; setpoint_R = 0;
+        integral_L = 0; integral_R = 0;
+
+        if (waktuSekarang - waktuJedaMulai >= DURASI_JEDA_MS) {
+          sedangJeda = false;
+          if (stepPersegi % 2 == 0) {
+            // Selesai jeda setelah lurus -> mulai Belok 90 derajat
+            markTheta = odom_theta;
+            hitungInverseKinematics(0.0, 0.35);
+          } else {
+            // Selesai jeda setelah belok -> mulai Lurus 2 meter
+            markX = odom_x; markY = odom_y;
+            hitungInverseKinematics(0.33, 0.0);
+          }
+        }
+      } else if (stepPersegi % 2 == 1) {
+        // Fase Lurus 2.0 meter
         float dSegmen = sqrt(pow(odom_x - markX, 2) + pow(odom_y - markY, 2));
         if (dSegmen >= targetJarak) {
-          markTheta = odom_theta;
-          hitungInverseKinematics(0.0, 0.35); // Belok 90 deg
+          hitungInverseKinematics(0, 0);
+          driveMotors(0, 0);
+          setpoint_L = 0; setpoint_R = 0;
+          integral_L = 0; integral_R = 0;
           stepPersegi++;
+          sedangJeda = true;
+          waktuJedaMulai = waktuSekarang;
         }
       } else {
-        if (abs(odom_theta - markTheta) >= (90.0 * PI / 180.0)) {
-          markX = odom_x; markY = odom_y;
+        // Fase Belok 90 derajat
+        if (fabs(odom_theta - markTheta) >= (90.0 * PI / 180.0)) {
+          hitungInverseKinematics(0, 0);
+          driveMotors(0, 0);
+          setpoint_L = 0; setpoint_R = 0;
+          integral_L = 0; integral_R = 0;
           if (stepPersegi >= 8) {
-            hitungInverseKinematics(0, 0);
-            driveMotors(0, 0);
-            setpoint_L = 0; setpoint_R = 0;
             modePengujian = 0;
+            markX = 0; markY = 0; markTheta = 0;
+            sedangJeda = false;
           } else {
-            hitungInverseKinematics(0.33, 0.0); // Maju 2m lagi
             stepPersegi++;
+            sedangJeda = true;
+            waktuJedaMulai = waktuSekarang;
           }
         }
       }
