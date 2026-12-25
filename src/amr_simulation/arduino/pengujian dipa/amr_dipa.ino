@@ -30,9 +30,9 @@ const bool INVERT_ENC_L   = true;
 const bool INVERT_ENC_R   = true;
 
 // ====================== 3. PARAMETER FISIK ROBOT =========================
-const float WHEEL_DIAMETER = 0.125; // meter (12.5 cm)
-const float WHEEL_BASE_B   = 0.462; // meter (46.2 cm)
-const float CPR_WHEEL      = 356.3; // Ticks per revolusi PG36 (7 PPR * 50.9 gearbox)
+const float WHEEL_DIAMETER = 0.125; // meter (5 inci = 0.125 meter)
+const float WHEEL_BASE_B   = 0.458; // meter (45.8 cm)
+const float CPR_WHEEL      = 356.3; // Ticks per revolusi PG36 (7 PPR * 50.1 gearbox)
 
 // ====================== 4. GAIN KENDALI PI ===============================
 // Parameter PI-PSO
@@ -148,8 +148,7 @@ PerformaTracker tracker_L, tracker_R;
 
 // ====================== 7. INTERRUPT SERVICE ROUTINES ====================
 void isrL() {
-  bool b = digitalRead(PIN_ENCB_L);
-  if (INVERT_ENC_L) b = !b;
+  byte b = digitalRead(PIN_ENCB_L);
   if (b == HIGH) {
     totalPulsa_L++;
     deltaPulsa_L++;
@@ -160,8 +159,7 @@ void isrL() {
 }
 
 void isrR() {
-  bool b = digitalRead(PIN_ENCB_R);
-  if (INVERT_ENC_R) b = !b;
+  byte b = digitalRead(PIN_ENCB_R);
   if (b == HIGH) {
     totalPulsa_R--;
     deltaPulsa_R--;
@@ -394,9 +392,8 @@ void setup() {
   pinMode(PIN_ENCA_R, INPUT_PULLUP);
   pinMode(PIN_ENCB_R, INPUT_PULLUP);
 
-  // Menggunakan FALLING dan memanggil pembalik arah di ISR (Aman 100%)
-  attachInterrupt(digitalPinToInterrupt(PIN_ENCA_L), isrL, FALLING);
-  attachInterrupt(digitalPinToInterrupt(PIN_ENCA_R), isrR, FALLING);
+  attachInterrupt(digitalPinToInterrupt(PIN_ENCA_L), isrL, RISING);
+  attachInterrupt(digitalPinToInterrupt(PIN_ENCA_R), isrR, RISING);
 
   driveMotors(0, 0);
 
@@ -478,58 +475,26 @@ void loop() {
         modePengujian = 0;
       }
     } else if (modePengujian == 5) {
-      // 3. Persegi Tertutup (4x2m = 8m) dengan Jeda Berhenti 0.5 Detik di Setiap Sudut
+      // 3. Persegi Tertutup (4x2m = 8m)
       static float markX = 0, markY = 0, markTheta = 0;
-      static bool sedangJeda = false;
-      static unsigned long waktuJedaMulai = 0;
-      const unsigned long DURASI_JEDA_MS = 500; // Berhenti 0.5 detik setiap transisi
-
-      if (sedangJeda) {
-        // Tahan robot diam penuh & bersihkan akumulasi integral PI
-        hitungInverseKinematics(0, 0);
-        driveMotors(0, 0);
-        setpoint_L = 0; setpoint_R = 0;
-        integral_L = 0; integral_R = 0;
-
-        if (waktuSekarang - waktuJedaMulai >= DURASI_JEDA_MS) {
-          sedangJeda = false;
-          if (stepPersegi % 2 == 0) {
-            // Selesai jeda setelah lurus -> mulai Belok 90 derajat
-            markTheta = odom_theta;
-            hitungInverseKinematics(0.0, 0.35);
-          } else {
-            // Selesai jeda setelah belok -> mulai Lurus 2 meter
-            markX = odom_x; markY = odom_y;
-            hitungInverseKinematics(0.33, 0.0);
-          }
-        }
-      } else if (stepPersegi % 2 == 1) {
-        // Fase Lurus 2.0 meter
+      if (stepPersegi % 2 == 1) {
         float dSegmen = sqrt(pow(odom_x - markX, 2) + pow(odom_y - markY, 2));
         if (dSegmen >= targetJarak) {
-          hitungInverseKinematics(0, 0);
-          driveMotors(0, 0);
-          setpoint_L = 0; setpoint_R = 0;
-          integral_L = 0; integral_R = 0;
+          markTheta = odom_theta;
+          hitungInverseKinematics(0.0, 0.35); // Belok 90 deg
           stepPersegi++;
-          sedangJeda = true;
-          waktuJedaMulai = waktuSekarang;
         }
       } else {
-        // Fase Belok 90 derajat
-        if (fabs(odom_theta - markTheta) >= (90.0 * PI / 180.0)) {
-          hitungInverseKinematics(0, 0);
-          driveMotors(0, 0);
-          setpoint_L = 0; setpoint_R = 0;
-          integral_L = 0; integral_R = 0;
+        if (abs(odom_theta - markTheta) >= (90.0 * PI / 180.0)) {
+          markX = odom_x; markY = odom_y;
           if (stepPersegi >= 8) {
+            hitungInverseKinematics(0, 0);
+            driveMotors(0, 0);
+            setpoint_L = 0; setpoint_R = 0;
             modePengujian = 0;
-            markX = 0; markY = 0; markTheta = 0;
-            sedangJeda = false;
           } else {
+            hitungInverseKinematics(0.33, 0.0); // Maju 2m lagi
             stepPersegi++;
-            sedangJeda = true;
-            waktuJedaMulai = waktuSekarang;
           }
         }
       }
