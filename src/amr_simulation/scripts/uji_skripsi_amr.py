@@ -524,7 +524,7 @@ class AMRBenchmark:
         last_x, last_y, last_th = 0.0, 0.0, 0.0
         t0 = time.time()
 
-        while time.time() - t0 < 65.0:
+        while time.time() - t0 < 80.0:
             l = ser.readline().decode('utf-8', errors='ignore').strip()
             if l.startswith("LOG:"):
                 parts = l.replace("LOG:", "").split(",")
