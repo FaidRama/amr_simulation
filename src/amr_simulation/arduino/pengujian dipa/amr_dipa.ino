@@ -70,6 +70,11 @@ unsigned long lastSerialCmdTime = 0;
 int modePengujian = 0; // 0=Standby, 1=Lurus 2m, 2=Rot 90, 3=Rot 180, 4=Rot 360, 5=Persegi, 10=Step, 99=ROS 2
 int stepPersegi = 0;
 float targetJarak = 0.0, targetSudut = 0.0;
+float persegiMarkX = 0.0, persegiMarkY = 0.0;
+bool persegiSedangJeda = false;
+unsigned long persegiWaktuJeda = 0;
+const unsigned long PERSEGI_JEDA_MS = 800; // Jeda berhenti penuh 0.8 detik tiap sudut
+const float PERSEGI_OMEGA_BELOK = 0.42;    // rad/s (cukup torsi untuk membalik caster tanpa selip)
 
 float step_target_rpm = 60.0;
 unsigned long step_start_time = 0;
@@ -361,13 +366,19 @@ void prosesPerintahSerial(char *cmd) {
       modePengujian = 4;
     } else if (m == '5') {
       noInterrupts(); deltaPulsa_L = 0; deltaPulsa_R = 0; interrupts();
-      odom_x = 0; odom_y = 0; odom_theta = 0;
+      odom_x = 0.0; odom_y = 0.0; odom_theta = 0.0;
+      integral_L = 0.0; integral_R = 0.0;
+      prev_error_L = 0.0; prev_error_R = 0.0;
+      persegiMarkX = 0.0; persegiMarkY = 0.0;
+      persegiSedangJeda = false;
       targetJarak = 2.0;
       stepPersegi = 1;
       hitungInverseKinematics(0.33, 0.0);
       modePengujian = 5;
     } else if (m == '0') {
       modePengujian = 0;
+      persegiSedangJeda = false;
+      persegiMarkX = 0.0; persegiMarkY = 0.0;
       hitungInverseKinematics(0, 0);
       driveMotors(0, 0);
       setpoint_L = 0; setpoint_R = 0;
@@ -468,33 +479,51 @@ void loop() {
       }
     } else if (modePengujian >= 2 && modePengujian <= 4) {
       // 2. Rotasi 90, 180, 360 Derajat
-      if (abs(odom_theta) >= targetSudut) {
+      if (fabs(odom_theta) >= targetSudut) {
         hitungInverseKinematics(0, 0);
         driveMotors(0, 0);
         setpoint_L = 0; setpoint_R = 0;
         modePengujian = 0;
       }
     } else if (modePengujian == 5) {
-      // 3. Persegi Tertutup (4x2m = 8m)
-      static float markX = 0, markY = 0, markTheta = 0;
-      if (stepPersegi % 2 == 1) {
-        float dSegmen = sqrt(pow(odom_x - markX, 2) + pow(odom_y - markY, 2));
+      // 3. Persegi Tertutup (4x2m = 8m): jeda diam penuh + target sudut absolut 90/180/270/360 deg
+      if (persegiSedangJeda) {
+        setpoint_L = 0.0; setpoint_R = 0.0;
+        driveMotors(0, 0);
+        if (waktuSekarang - persegiWaktuJeda >= PERSEGI_JEDA_MS) {
+          persegiSedangJeda = false;
+          if (stepPersegi % 2 == 0) {
+            // Mulai belok 90 derajat dari posisi diam penuh (PI & filter sudah 0)
+            hitungInverseKinematics(0.0, PERSEGI_OMEGA_BELOK);
+          } else {
+            // Tandai sudut diam aktual sebelum mulai sisi lurus 2.0 m berikutnya
+            persegiMarkX = odom_x;
+            persegiMarkY = odom_y;
+            hitungInverseKinematics(0.33, 0.0);
+          }
+        }
+      } else if (stepPersegi % 2 == 1) {
+        float dSegmen = sqrt(pow(odom_x - persegiMarkX, 2) + pow(odom_y - persegiMarkY, 2));
         if (dSegmen >= targetJarak) {
-          markTheta = odom_theta;
-          hitungInverseKinematics(0.0, 0.35); // Belok 90 deg
+          setpoint_L = 0.0; setpoint_R = 0.0;
+          driveMotors(0, 0);
           stepPersegi++;
+          persegiSedangJeda = true;
+          persegiWaktuJeda = waktuSekarang;
         }
       } else {
-        if (abs(odom_theta - markTheta) >= (90.0 * PI / 180.0)) {
-          markX = odom_x; markY = odom_y;
+        // Target sudut absolut agar galat overshoot sudut tidak menumpuk antar tikungan
+        float targetThetaAbs = ((float)(stepPersegi / 2)) * (PI / 2.0);
+        if (fabs(odom_theta) >= targetThetaAbs) {
+          setpoint_L = 0.0; setpoint_R = 0.0;
+          driveMotors(0, 0);
           if (stepPersegi >= 8) {
-            hitungInverseKinematics(0, 0);
-            driveMotors(0, 0);
-            setpoint_L = 0; setpoint_R = 0;
             modePengujian = 0;
+            persegiSedangJeda = false;
           } else {
-            hitungInverseKinematics(0.33, 0.0); // Maju 2m lagi
             stepPersegi++;
+            persegiSedangJeda = true;
+            persegiWaktuJeda = waktuSekarang;
           }
         }
       }
