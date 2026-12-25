@@ -1,0 +1,4 @@
+Human_Aware_State,Plafon_vmax_m_s,Durasi_Mean_s,Durasi_SD_s,Proporsi_Mean_pct,V_cmd_Mean,V_safe_Mean,V_act_Mean,V_act_SD,V_act_Median,Clr_Min_Mean,Clr_Min_SD,Clr_Med_Mean
+NORMAL,0.45,157.48,8.72,79.6,0.346,0.311,0.316,0.017,0.419,0.241,0.033,0.653
+REDUCED_SPEED,0.20,7.47,2.25,3.8,0.433,0.205,0.212,0.02,0.198,1.006,0.167,1.232
+SAFE_STOP,0.00,32.8,1.0,16.6,0.095,0.015,0.015,0.004,0.0,1.036,0.174,1.434
